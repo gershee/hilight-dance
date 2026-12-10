@@ -1,7 +1,7 @@
 # HiLight Dance — Music Mode fork of HiLight Studio
 
 Fork of DhananjayBhosale/hilight-studio (MIT) at upstream `d9cf449` (1.0.19-rc.1).
-Branch `music-mode`. Version `1.0.19-dance.2` (versionCode 23). App label "HiLight Dance".
+Branch `music-mode`. Version `1.0.19-dance.3` (versionCode 24). App label "HiLight Dance".
 All Music Mode code is new and written for this fork; nothing was copied from the GPL-3.0
 projects (HilightLink, hilight-plus).
 
@@ -132,9 +132,24 @@ or copy the APK to the phone and open it (allow "install unknown apps" for your 
 
 ### Pairing: Shizuku (recommended for Music Mode)
 1. Install Shizuku, start it via Wireless debugging (Settings → Developer options → Wireless
-   debugging; Shizuku → Pairing, then Start). Restart it after every reboot.
+   debugging; Shizuku → Pairing, then Start).
 2. Open HiLight Dance → Setup → choose Shizuku (or Auto) → approve the Shizuku prompt.
 3. The top pill should read "Connected · 8 LEDs · Shizuku".
+
+### Survive reboots (one-time setup on the phone, non-root)
+Wireless debugging turns off on every reboot, so Shizuku stops. Shizuku can re-enable Wireless
+debugging and start itself on boot if it holds `WRITE_SECURE_SETTINGS`. HiLight Dance can grant
+that permission via Shizuku in one tap:
+1. Make sure Shizuku is running and connected (top pill: "Connected · 8 LEDs · Shizuku").
+2. Open HiLight Dance → Setup → **Survive reboots** card → tap **Grant** (grants
+   `WRITE_SECURE_SETTINGS` to both `moe.shizuku.privileged.api` and `com.hilight.studio`).
+3. Tap **Open Shizuku** → Shizuku **Settings** → **Start on boot (non-root)** → turn it **on**.
+4. Note: Shizuku's non-root Start on boot requires Wi-Fi; if the phone boots on mobile data,
+   Shizuku starts as soon as Wi-Fi connects.
+5. Once Shizuku comes back after a reboot, HiLight Dance automatically reconnects and restores
+   normal notification-light rules. Music Mode stays off by default; if you enable **Offer to
+   resume Music Mode after a restart** in the Survive reboots card, HiLight posts a notification
+   to tap and resume (Android forbids starting microphone capture from the background).
 
 ### Pairing: adb helper (computer or on-device wireless adb)
 Run the command shown in Setup (unchanged from upstream). The helper now also opens the music

@@ -28,6 +28,12 @@
          debugging or from adb, and approves this app in Shizuku's own dialog. -->
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
+    <!-- Only ever granted by the user through Shizuku; reserved for re-enabling wireless
+         debugging; the app does not use it yet. -->
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
     </queries>

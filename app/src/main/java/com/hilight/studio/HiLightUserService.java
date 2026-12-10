@@ -55,6 +55,13 @@ public final class HiLightUserService extends IHiLightService.Stub {
     }
 
     @Override
+    public String grantSecureSettings(String packageName) {
+        String result = SecureSettingsGrant.run(packageName, BuildConfig.APPLICATION_ID);
+        Log.i("grantSecureSettings(" + packageName + ") -> " + result);
+        return result;
+    }
+
+    @Override
     public String status() {
         String raw = engine.status();
         try {

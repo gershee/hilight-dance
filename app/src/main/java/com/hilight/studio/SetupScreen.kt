@@ -22,8 +22,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BugReport
@@ -35,6 +37,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -357,6 +360,8 @@ fun SetupScreen(store: Store) {
                 }
             }
         }
+
+        RebootCard(store)
 
         PixelCard {
             ToggleRow(stringResource(R.string.shizuku_recovery_setting), notifyShizukuLoss,
@@ -805,6 +810,181 @@ fun SetupScreen(store: Store) {
                     ButtonLabel(stringResource(R.string.setup_forget_chats_dismiss))
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun RebootCard(store: Store) {
+    val ctx = LocalContext.current
+    val resources = LocalResources.current
+    val helperStatus by store.status.collectAsStateWithLifecycle()
+    val resumeMusicAfterRestart by store.resumeMusicAfterRestart.collectAsStateWithLifecycle()
+    val backendReachable = store.isRendererConnectedForUi(helperStatus)
+    var status by remember { mutableStateOf<RebootSetupStatus?>(null) }
+    var granting by remember { mutableStateOf(false) }
+    var grantError by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            val reachable = store.isRendererConnectedForUi(store.status.value)
+            status = withContext(Dispatchers.IO) {
+                RebootSetupChecker.read(ctx, store.shizuku, reachable)
+            }
+            delay(1500)
+        }
+    }
+
+    PixelCard {
+        SectionTitle(stringResource(R.string.reboot_title))
+        Caption(stringResource(R.string.reboot_explainer))
+
+        val current = status?.copy(backendReachable = backendReachable)
+        if (current != null) {
+            RebootStatusRow(
+                stringResource(R.string.reboot_status_shizuku_installed),
+                current.shizukuInstalled,
+            )
+            RebootStatusRow(
+                stringResource(R.string.reboot_status_shizuku_running),
+                current.shizukuRunning,
+            )
+            RebootStatusRow(
+                stringResource(R.string.reboot_status_shizuku_wss),
+                current.shizukuHasWriteSecureSettings,
+            )
+            RebootStatusRow(
+                stringResource(R.string.reboot_status_backend_reachable),
+                current.backendReachable,
+            )
+            RebootStatusRow(
+                stringResource(R.string.reboot_status_app_wss),
+                current.appHasWriteSecureSettings,
+            )
+
+            val step = nextRebootStep(current)
+            Caption(stringResource(rebootStepHint(step)))
+
+            when (step) {
+                RebootStep.INSTALL_SHIZUKU -> {
+                    Button(onClick = { openShizukuListing(ctx) }) {
+                        ButtonLabel(stringResource(R.string.reboot_action_get_shizuku))
+                    }
+                }
+
+                RebootStep.START_SHIZUKU -> {
+                    Button(onClick = { openShizuku(ctx) }) {
+                        ButtonLabel(stringResource(R.string.reboot_action_open_shizuku))
+                    }
+                }
+
+                RebootStep.ALLOW_SHIZUKU_ACCESS -> {
+                    Button(onClick = { store.shizuku.requestPermission() }) {
+                        ButtonLabel(stringResource(R.string.reboot_action_allow_shizuku))
+                    }
+                    TextButton(onClick = { openShizuku(ctx) }) {
+                        ButtonLabel(stringResource(R.string.reboot_action_open_shizuku))
+                    }
+                }
+
+                RebootStep.GRANT -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            enabled = !granting,
+                            onClick = {
+                                if (granting) return@Button
+                                granting = true
+                                grantError = null
+                                val snapshot = current
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        RebootSetup.grantAll(
+                                            { store.shizuku.grantSecureSettings(it) },
+                                            ctx.packageName,
+                                            snapshot,
+                                        )
+                                    }
+                                    when (val outcome = describeGrantResult(result)) {
+                                        GrantOutcome.Ok -> {
+                                            grantError = null
+                                            Toast.makeText(
+                                                ctx.applicationContext,
+                                                R.string.reboot_grant_ok,
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                        is GrantOutcome.Failed -> {
+                                            grantError = if (outcome.detail != null) {
+                                                resources.getString(outcome.res, outcome.detail)
+                                            } else {
+                                                resources.getString(outcome.res)
+                                            }
+                                        }
+                                    }
+                                    val reachable = store.isRendererConnectedForUi(store.status.value)
+                                    status = withContext(Dispatchers.IO) {
+                                        RebootSetupChecker.read(ctx, store.shizuku, reachable)
+                                    }
+                                    granting = false
+                                }
+                            },
+                        ) {
+                            if (granting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                ButtonLabel(stringResource(R.string.reboot_action_granting))
+                            } else {
+                                ButtonLabel(stringResource(R.string.reboot_action_grant))
+                            }
+                        }
+                        TextButton(onClick = { openShizuku(ctx) }) {
+                            ButtonLabel(stringResource(R.string.reboot_action_open_shizuku))
+                        }
+                    }
+                }
+
+                RebootStep.OPEN_SHIZUKU_SETTINGS -> {
+                    Button(onClick = { openShizuku(ctx) }) {
+                        ButtonLabel(stringResource(R.string.reboot_action_open_shizuku))
+                    }
+                }
+            }
+
+            if (step != RebootStep.OPEN_SHIZUKU_SETTINGS) {
+                grantError?.let { err ->
+                    Text(
+                        err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        }
+
+        ToggleRow(
+            stringResource(R.string.reboot_resume_music_setting),
+            resumeMusicAfterRestart,
+            onChange = store::setResumeMusicAfterRestart,
+        )
+        Caption(stringResource(R.string.reboot_resume_music_help))
+    }
+}
+
+@Composable
+private fun RebootStatusRow(label: String, ok: Boolean) {
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Caption(label, modifier = Modifier.weight(1f).padding(end = 12.dp))
+        LivePill(
+            text = stringResource(if (ok) R.string.reboot_state_yes else R.string.reboot_state_no),
+            ok = ok,
         )
     }
 }

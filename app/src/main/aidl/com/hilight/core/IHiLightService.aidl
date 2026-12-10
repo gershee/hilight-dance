@@ -27,4 +27,11 @@ interface IHiLightService {
      * ambient config is in "music" mode, and always through the renderer's safety guard.
      */
     oneway void pushMusicFrame(in int[] colors) = 5;
+
+    /**
+     * Grants android.permission.WRITE_SECURE_SETTINGS to a whitelisted package (Shizuku or this
+     * app) via `cmd package grant`. Synchronous (runs as the shell UID); returns "ok" on success
+     * or "error: <short reason>" on failure.
+     */
+    String grantSecureSettings(String packageName) = 6;
 }

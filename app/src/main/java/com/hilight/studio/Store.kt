@@ -427,6 +427,10 @@ class Store private constructor(private val app: Context) {
     @Volatile private var musicStartedElapsedMs = 0L
     private val musicLink = MusicLink(app)
 
+    private val _resumeMusicAfterRestart =
+        MutableStateFlow(prefs.getBoolean("resumeMusicAfterRestart", false))
+    val resumeMusicAfterRestart: StateFlow<Boolean> = _resumeMusicAfterRestart.asStateFlow()
+
     private val _presets = MutableStateFlow(loadPresets())
     val presets: StateFlow<List<Preset>> = _presets.asStateFlow()
 
@@ -610,6 +614,9 @@ class Store private constructor(private val app: Context) {
         // after a loss the ADB helper needs to be told to take over.
         shizuku.onAvailabilityChanged = {
             main.post {
+                if (shizuku.state.value == ShizukuBackend.State.CONNECTED) {
+                    Log.i(TAG, "shizuku binder back / renderer connected")
+                }
                 if (shizuku.unresolvedIncompatibleRenderer.value) {
                     holdForUnresolvedIncompatibleShizuku()
                 } else if (!resumeLifecycleIfPossible()) {
@@ -622,6 +629,7 @@ class Store private constructor(private val app: Context) {
                     }
                 }
                 updateShizukuRecoveryNotice()
+                maybeOfferMusicResume()
                 HiLightTile.refresh(app)
             }
         }
@@ -1418,8 +1426,15 @@ class Store private constructor(private val app: Context) {
         ctx.startActivity(intent)
     }
 
+    fun setResumeMusicAfterRestart(v: Boolean) {
+        _resumeMusicAfterRestart.value = v
+        prefs.edit().putBoolean("resumeMusicAfterRestart", v).apply()
+        if (!v) cancelMusicResumeNotification()
+    }
+
     /** Called by [MusicService] on main once capture is running. */
     internal fun onMusicServiceStarted() {
+        cancelMusicResumeNotification()
         if (_musicActive.value) return
         Log.i(TAG, "music: session started (${_music.value.style.key}, ${_music.value.source.key}, " +
             "cap ${_music.value.sessionMs() / 1000}s)")
@@ -1427,6 +1442,7 @@ class Store private constructor(private val app: Context) {
         musicArmPending = true
         _musicLastStop.value = null
         _musicActive.value = true
+        prefs.edit().putBoolean("musicWasRunning", true).apply()
         pushCurrent(arm = true)
         MusicTile.refresh(app)
         HiLightTile.refresh(app)
@@ -1441,6 +1457,10 @@ class Store private constructor(private val app: Context) {
             main.post { stopMusic(reason) }
             return
         }
+        if (reason != MusicStopReason.SERVICE_GONE) {
+            prefs.edit().putBoolean("musicWasRunning", false).apply()
+        }
+        cancelMusicResumeNotification()
         val wasActive = _musicActive.value
         _musicActive.value = false
         musicArmPending = false
@@ -1460,6 +1480,62 @@ class Store private constructor(private val app: Context) {
         MusicService.stop(app)
         MusicTile.refresh(app)
         HiLightTile.refresh(app)
+    }
+
+    private fun maybeOfferMusicResume() {
+        val shizukuConnected = shizuku.state.value == ShizukuBackend.State.CONNECTED &&
+            !shizuku.unresolvedIncompatibleRenderer.value
+        if (!shouldOfferMusicResume(
+                optedIn = _resumeMusicAfterRestart.value,
+                wasRunning = prefs.getBoolean("musicWasRunning", false),
+                musicActive = _musicActive.value,
+                shizukuConnected = shizukuConnected,
+            )
+        ) return
+        val nm = app.getSystemService(android.app.NotificationManager::class.java) ?: return
+        if (!nm.areNotificationsEnabled()) return
+        nm.createNotificationChannel(
+            android.app.NotificationChannel(
+                MUSIC_RESUME_CHANNEL,
+                app.getString(R.string.music_resume_channel),
+                android.app.NotificationManager.IMPORTANCE_DEFAULT,
+            )
+        )
+        if (nm.getNotificationChannel(MUSIC_RESUME_CHANNEL)?.importance ==
+            android.app.NotificationManager.IMPORTANCE_NONE
+        ) return
+        val launch = Intent(app, MusicLaunchActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val pending = android.app.PendingIntent.getActivity(
+            app,
+            MUSIC_RESUME_NOTIFICATION_ID,
+            launch,
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val body = app.getString(R.string.music_resume_body)
+        runCatching {
+            nm.notify(
+                MUSIC_RESUME_NOTIFICATION_ID,
+                android.app.Notification.Builder(app, MUSIC_RESUME_CHANNEL)
+                    .setSmallIcon(R.drawable.hilight_logo)
+                    .setContentTitle(app.getString(R.string.music_resume_title))
+                    .setContentText(body)
+                    .setStyle(android.app.Notification.BigTextStyle().bigText(body))
+                    .setContentIntent(pending)
+                    .setAutoCancel(true)
+                    .setOnlyAlertOnce(true)
+                    .setCategory(android.app.Notification.CATEGORY_STATUS)
+                    .setLocalOnly(true)
+                    .build(),
+            )
+        }.onFailure { Log.w(TAG, "could not post music resume notification", it) }
+    }
+
+    private fun cancelMusicResumeNotification() {
+        runCatching {
+            app.getSystemService(android.app.NotificationManager::class.java)
+                ?.cancel(MUSIC_RESUME_NOTIFICATION_ID)
+        }
     }
 
     /** Called by [MusicService.onDestroy]; covers a service the system killed or that failed. */
@@ -3373,6 +3449,8 @@ class Store private constructor(private val app: Context) {
         private const val DUPLICATE_HEARTBEAT_GRACE_MS = 1_200L
         internal const val COLD_BRIDGE_DISCOVERY_SAMPLES = 3
         internal const val COLD_BRIDGE_DISCOVERY_INTERVAL_MS = 150L
+        private const val MUSIC_RESUME_CHANNEL = "music_resume"
+        private const val MUSIC_RESUME_NOTIFICATION_ID = 57
 
         @Volatile
         private var instance: Store? = null

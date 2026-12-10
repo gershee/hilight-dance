@@ -600,6 +600,12 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         true
     }.getOrDefault(false)
 
+    fun binderPresent(): Boolean = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+
+    fun hasShizukuPermission(): Boolean =
+        binderPresent() &&
+            shizukuPermission(Shizuku::checkSelfPermission) == ShizukuPermission.GRANTED
+
     /** Re-evaluates availability, and connects when it can be done without user interaction. */
     fun refresh() {
         if (_unresolvedIncompatibleRenderer.value || releaseTerminationBinder != null) return
@@ -1502,6 +1508,21 @@ class ShizukuBackend(private val ctx: Context) : Backend {
     fun pushMusicFrame(colors: IntArray): Boolean {
         val s = service ?: return false
         return runCatching { s.pushMusicFrame(colors) }.isSuccess
+    }
+
+    /**
+     * Grants WRITE_SECURE_SETTINGS to a whitelisted package via the shell-UID user service.
+     * Blocking — call from a background thread.
+     */
+    fun grantSecureSettings(pkg: String): String {
+        val s = service ?: return "error: not connected"
+        return runCatching { s.grantSecureSettings(pkg) }.fold(
+            onSuccess = { it ?: "error: renderer did not reply (reconnect Shizuku)" },
+            onFailure = { e ->
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                if (e is RemoteException) "error: $msg (reconnect Shizuku)" else "error: $msg"
+            },
+        )
     }
 
     override fun push(json: String) {

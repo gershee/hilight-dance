@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Survive reboots (HiLight Dance fork). English only for now; Japanese falls back to these. -->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+    <string name="reboot_title">Survive reboots</string>
+    <string name="reboot_explainer">After a reboot Wireless debugging is off, so Shizuku stops. Shizuku can start itself on boot, but only if it is allowed to change secure settings. Tap Grant once. It needs Wi-Fi at boot; on mobile data it starts as soon as Wi-Fi connects.</string>
+
+    <string name="reboot_status_shizuku_installed">Shizuku installed</string>
+    <string name="reboot_status_shizuku_running">Shizuku running</string>
+    <string name="reboot_status_shizuku_wss">Shizuku can change secure settings</string>
+    <string name="reboot_status_backend_reachable">HiLight can reach the lights</string>
+    <string name="reboot_status_app_wss">HiLight can change secure settings (for a later wireless-debugging helper)</string>
+    <string name="reboot_state_yes">yes</string>
+    <string name="reboot_state_no">no</string>
+
+    <string name="reboot_hint_install_shizuku">Shizuku is not installed.</string>
+    <string name="reboot_hint_start_shizuku">Shizuku is not running. Open it and start it first.</string>
+    <string name="reboot_hint_allow_shizuku">HiLight does not have Shizuku access yet.</string>
+    <string name="reboot_hint_grant">Tap Grant once to allow changing secure settings.</string>
+    <string name="reboot_hint_open_settings">Open Shizuku, then Settings &gt; Start on boot (non-root), and turn it on.</string>
+
+    <string name="reboot_action_get_shizuku">Get Shizuku</string>
+    <string name="reboot_action_open_shizuku">Open Shizuku</string>
+    <string name="reboot_action_allow_shizuku">Allow Shizuku access</string>
+    <string name="reboot_action_grant">Grant</string>
+    <string name="reboot_action_granting">Granting…</string>
+    <string name="reboot_grant_ok">Secure settings permission granted.</string>
+
+    <string name="reboot_err_not_connected">Grant failed: HiLight is not connected to Shizuku yet. Reconnect and try again.</string>
+    <string name="reboot_err_not_allowed">Grant failed: package is not allowed.</string>
+    <string name="reboot_err_timeout">Grant failed: timed out waiting for Shizuku.</string>
+    <string name="reboot_err_generic">Grant failed: %1$s</string>
+
+    <string name="reboot_resume_music_setting">Offer to resume Music Mode after a restart</string>
+    <string name="reboot_resume_music_help">Off by default. Android does not let apps start the microphone from the background, so after Shizuku comes back HiLight posts a notification; tap it to resume.</string>
+
+    <string name="music_resume_channel">Music Mode resume</string>
+    <string name="music_resume_title">Resume Music Mode?</string>
+    <string name="music_resume_body">Shizuku is back. Tap to resume Music Mode.</string>
+</resources>
