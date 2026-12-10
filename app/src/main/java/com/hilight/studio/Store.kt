@@ -1413,6 +1413,10 @@ class Store private constructor(private val app: Context) {
         MusicTile.refresh(app)
     }
 
+    fun setPreferPlaybackCapture(v: Boolean) {
+        setMusic(_music.value.copy(preferPlaybackCapture = v))
+    }
+
     /**
      * Starts Music Mode from a UI surface. Always goes through [MusicLaunchActivity] so the
      * microphone permission prompt, the optional screen-capture consent and the foreground-service

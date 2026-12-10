@@ -16,6 +16,8 @@
     <string name="music_blocked">Held dark by %1$s.</string>
     <string name="music_visualizer_silent">Media is playing but the system visualizer is delivering nothing. Allow phone-audio capture to use playback capture instead.</string>
     <string name="music_grant_capture">Allow phone-audio capture</string>
+    <string name="music_playback_blocked">Media is playing, but this app blocks playback capture (for example Spotify). Turn off playback capture to use the system visualizer instead.</string>
+    <string name="music_use_visualizer">Use system visualizer</string>
     <string name="music_mic_blocked">The microphone is delivering pure silence. Android may be withholding it; stop and start Music Mode from this screen.</string>
     <string name="music_mic_denied">Music Mode needs the microphone permission.</string>
     <string name="music_start_failed">Could not start Music Mode.</string>
@@ -28,7 +30,7 @@
     <string name="music_source_phone_caption">What this phone is playing. Uses the system visualizer first; falls back to playback capture (needs screen-capture consent). Some apps block capture.</string>
     <string name="music_source_both_caption">Mic and phone audio together; the ring follows whichever is louder.</string>
     <string name="music_prefer_capture">Use playback capture for phone audio</string>
-    <string name="music_prefer_capture_caption">Asks for screen-capture consent each session, but works where the visualizer returns nothing.</string>
+    <string name="music_prefer_capture_caption">Asks for screen-capture consent each session. Streaming apps like Spotify block playback capture (resulting in silence); leave this off to use the system visualizer.</string>
 
     <string name="music_style">Style</string>
     <string name="music_style_spectrum">Spectrum</string>

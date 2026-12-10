@@ -166,6 +166,9 @@ class MusicService : Service() {
                 if (configuredSource != settings.source ||
                     configuredPreferPlayback != settings.preferPlaybackCapture
                 ) {
+                    if (configuredPreferPlayback && !settings.preferPlaybackCapture) {
+                        visualizerFailed = false
+                    }
                     if (!configureInputs(settings)) {
                         stop(MusicStopReason.CAPTURE_FAILED)
                         break
@@ -199,6 +202,10 @@ class MusicService : Service() {
                 val snap = current?.analyzer?.snapshot() ?: MusicAnalyzer.Snapshot.silence()
 
                 val now = SystemClock.elapsedRealtime()
+                val cur = current
+                val playbackBlocked = cur?.feed == MusicFeed.PLAYBACK_CAPTURE &&
+                    audio?.isMusicActive == true &&
+                    now - maxOf(cur.lastSignalMs, cur.startedMs) >= PLAYBACK_BLOCKED_MS
                 val track = trackState.view()
                 val styleKey = if (settings.shuffle) {
                     shuffle.configure(settings.shuffleKeys(), settings.shuffleDwellMs())
@@ -271,6 +278,7 @@ class MusicService : Service() {
                             link = lastResult.code,
                             remainingMs = store.musicRemainingMs(),
                             visualizerSilent = visualizerSilent,
+                            playbackBlocked = playbackBlocked,
                             micBlocked = micBlocked,
                             style = styleKey,
                             albumColors = track.palette?.toList().orEmpty(),
@@ -288,6 +296,7 @@ class MusicService : Service() {
                             "rms=${"%.4f".format(snap.loudness)} levels=" +
                             snap.levels.joinToString(",") { "%.2f".format(it) } +
                             " visSilent=$visualizerSilent micZeros=$micBlocked " +
+                            "playbackBlocked=$playbackBlocked " +
                             "remaining=${store.musicRemainingMs() / 1000}s",
                     )
                 }
@@ -431,6 +440,7 @@ class MusicService : Service() {
         private const val PUBLISH_MS = 66L
         private const val LOG_MS = 5_000L
         private const val VISUALIZER_SILENT_MS = 4_000L
+        private const val PLAYBACK_BLOCKED_MS = 3_000L
         private const val MIC_ZERO_MS = 3_000L
         private const val BOTH_HYSTERESIS_MS = 1_000L
 

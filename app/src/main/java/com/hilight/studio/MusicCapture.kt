@@ -14,6 +14,7 @@ import android.media.projection.MediaProjection
 import android.os.SystemClock
 import android.util.Log
 import com.hilight.core.MusicAnalyzer
+import kotlin.math.abs
 
 /**
  * One audio input feeding one [MusicAnalyzer]. Every implementation is defensive: a failure to
@@ -185,7 +186,10 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
 
     override val feed = MusicFeed.VISUALIZER
     override val analyzer = MusicAnalyzer(PcmCapture.SAMPLE_RATE)
+    private val audio: AudioManager? = ctx.getSystemService(AudioManager::class.java)
     private var visualizer: Visualizer? = null
+    @Volatile private var currentScalingMode = Visualizer.SCALING_MODE_NORMALIZED
+    private var quietSinceMs = 0L
     @Volatile override var lastSignalMs = 0L
         private set
     @Volatile override var startedMs = 0L
@@ -203,19 +207,67 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
             v.enabled = false
             val range = Visualizer.getCaptureSizeRange()
             v.captureSize = MusicAnalyzer.FFT_SIZE.coerceIn(range[0], range[1])
-            v.scalingMode = Visualizer.SCALING_MODE_NORMALIZED
+            currentScalingMode = runCatching {
+                val rc = v.setScalingMode(Visualizer.SCALING_MODE_AS_PLAYED)
+                if (rc == Visualizer.SUCCESS) {
+                    Visualizer.SCALING_MODE_AS_PLAYED
+                } else {
+                    Log.w(TAG, "visualizer: SCALING_MODE_AS_PLAYED returned $rc; keeping default")
+                    v.scalingMode
+                }
+            }.onFailure {
+                Log.w(TAG, "visualizer: SCALING_MODE_AS_PLAYED unsupported; keeping default", it)
+            }.getOrElse {
+                runCatching { v.scalingMode }.getOrDefault(Visualizer.SCALING_MODE_NORMALIZED)
+            }
+            quietSinceMs = 0L
             val rateMilliHz = Visualizer.getMaxCaptureRate()
             val stepMs = (1_000_000L / rateMilliHz.coerceAtLeast(1)).coerceIn(10L, 200L)
             val status = v.setDataCaptureListener(
                 object : Visualizer.OnDataCaptureListener {
                     override fun onWaveFormDataCapture(v: Visualizer?, w: ByteArray?, rate: Int) = Unit
-                    override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, rate: Int) {
+                    override fun onFftDataCapture(vis: Visualizer?, fft: ByteArray?, rate: Int) {
                         if (fft == null) return
                         callbacks++
+                        val now = SystemClock.elapsedRealtime()
                         // Skip DC/Nyquist (indices 0, 1): an idle mix can carry a DC offset.
-                        var any = false
-                        for (i in 2 until fft.size) if (fft[i].toInt() != 0) { any = true; break }
-                        if (any) lastSignalMs = SystemClock.elapsedRealtime()
+                        var maxAbs = 0
+                        for (i in 2 until fft.size) {
+                            val a = abs(fft[i].toInt())
+                            if (a > maxAbs) maxAbs = a
+                        }
+                        if (maxAbs >= 1) lastSignalMs = now
+                        if (currentScalingMode == Visualizer.SCALING_MODE_AS_PLAYED &&
+                            audio?.isMusicActive == true &&
+                            maxAbs <= 1
+                        ) {
+                            if (quietSinceMs == 0L) {
+                                quietSinceMs = now
+                            } else if (now - quietSinceMs > AS_PLAYED_QUIET_MS) {
+                                val target = vis ?: v
+                                val switched = runCatching {
+                                    check(target.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED) == Visualizer.SUCCESS)
+                                    true
+                                }.recoverCatching {
+                                    target.enabled = false
+                                    try {
+                                        target.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED) == Visualizer.SUCCESS
+                                    } finally {
+                                        runCatching { target.enabled = true }
+                                    }
+                                }.onFailure {
+                                    Log.w(TAG, "visualizer: failed to switch to SCALING_MODE_NORMALIZED", it)
+                                }.getOrDefault(false)
+                                currentScalingMode = Visualizer.SCALING_MODE_NORMALIZED
+                                quietSinceMs = 0L
+                                Log.i(
+                                    TAG,
+                                    "visualizer: AS_PLAYED quiet while media plays; switched to SCALING_MODE_NORMALIZED (ok=$switched)",
+                                )
+                            }
+                        } else {
+                            quietSinceMs = 0L
+                        }
                         analyzer.pushVisualizerFft(fft, rate, stepMs)
                     }
                 },
@@ -230,7 +282,10 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
             visualizer = v
             startedMs = SystemClock.elapsedRealtime()
             lastSignalMs = 0L
-            Log.i(TAG, "visualizer: session 0, capture ${v.captureSize}, ${rateMilliHz / 1000.0} Hz")
+            Log.i(
+                TAG,
+                "visualizer: session 0, capture ${v.captureSize}, ${rateMilliHz / 1000.0} Hz, scalingMode=$currentScalingMode",
+            )
             true
         } catch (t: Throwable) {
             // RuntimeException / UnsupportedOperationException when the output mix is not allowed.
@@ -242,11 +297,13 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
     override fun stop() {
         val v = visualizer ?: return
         visualizer = null
+        quietSinceMs = 0L
         runCatching { v.enabled = false }
         runCatching { v.release() }
     }
 
     companion object {
         private const val TAG = "HiLightMusic"
+        private const val AS_PLAYED_QUIET_MS = 1_500L
     }
 }

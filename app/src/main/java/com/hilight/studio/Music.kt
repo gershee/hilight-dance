@@ -252,6 +252,8 @@ data class MusicLive(
     val remainingMs: Long = 0,
     /** Phone audio requested but the Visualizer is delivering nothing while media plays. */
     val visualizerSilent: Boolean = false,
+    /** Playback capture delivering silence while media plays (for example, an app blocking capture). */
+    val playbackBlocked: Boolean = false,
     /** Microphone delivering exact digital zeros: Android is withholding it (background start). */
     val micBlocked: Boolean = false,
     /** The style on the ring right now (differs from the setting while shuffle is on). */

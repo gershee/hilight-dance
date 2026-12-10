@@ -31,11 +31,14 @@ public final class MusicAnalyzer {
     /** Time-domain RMS threshold below which PCM frames are treated as silence. */
     public static final double SILENCE_RMS = 0.004;
 
-    private static final double VISUALIZER_SILENCE_RMS = 0.01;
+    private static final double VISUALIZER_SILENCE_RMS = 0.0006;
     private static final double MIN_PEAK = 0.08;
     private static final double MIN_FLUX = 0.05;
     private static final double ONSET_MAX_HZ = 180.0;
-    private static final double PEAK_DECAY_MS = 4000.0;
+    private static final double PEAK_HOLD_MS = 800.0;
+    private static final double PEAK_DECAY_MS = 2200.0;
+    private static final double FLOOR_FALL_MS = 300.0;
+    private static final double FLOOR_RISE_MS = 2500.0;
     private static final double REFRACTORY_MS = 250.0;
     private static final double MIN_IOI_MS = 250.0;
     private static final double MAX_IOI_MS = 1500.0;
@@ -171,6 +174,8 @@ public final class MusicAnalyzer {
 
     // Band AGC and smoothed output state
     private final double[] peaks = new double[BANDS];
+    private final double[] peakHoldMs = new double[BANDS];
+    private final double[] floors = new double[BANDS];
     private final double[] levels = new double[BANDS];
 
     // Onset detection and tempo tracking state
@@ -239,7 +244,7 @@ public final class MusicAnalyzer {
 
     /**
      * Sets input sensitivity in [0, 1] (clamped; default 0.5).
-     * Maps linearly to gain {@code 0.5 + 2.0 * s}.
+     * Maps linearly to gain {@code 0.45 + 1.55 * s}.
      */
     public synchronized void setSensitivity(double s) {
         this.sensitivity = clamp01Safe(s);
@@ -329,12 +334,13 @@ public final class MusicAnalyzer {
         }
 
         // Packed Visualizer format: [0]=DC real, [1]=Nyquist real, [2k, 2k+1]=Re/Im(k)
-        visualizerMags[0] = Math.abs((double) fft[0]) / 128.0;
-        visualizerMags[half] = Math.abs((double) fft[1]) / 128.0;
+        double scale = 128.0 * 16.0;
+        visualizerMags[0] = Math.abs((double) fft[0]) / scale;
+        visualizerMags[half] = Math.abs((double) fft[1]) / scale;
         for (int k = 1; k < half; k++) {
             double re = fft[2 * k];
             double im = fft[2 * k + 1];
-            visualizerMags[k] = Math.hypot(re, im) / 128.0;
+            visualizerMags[k] = Math.hypot(re, im) / scale;
         }
 
         double sumSq = 0.0;
@@ -375,6 +381,8 @@ public final class MusicAnalyzer {
         sinceLastHop = 0;
 
         Arrays.fill(peaks, MIN_PEAK);
+        Arrays.fill(peakHoldMs, 0.0);
+        Arrays.fill(floors, 0.0);
         Arrays.fill(levels, 0.0);
 
         prevCompressedMags = null;
@@ -435,10 +443,12 @@ public final class MusicAnalyzer {
             silentForMs = 0.0;
         }
 
-        double gain = 0.5 + 2.0 * sensitivity;
+        double gain = 0.45 + 1.55 * sensitivity;
         double attack = 1.0 - 0.5 * smoothing;
         double release = 0.6 - 0.54 * smoothing;
         double peakDecay = Math.exp(-stepMs / PEAK_DECAY_MS);
+        double floorFall = 1.0 - Math.exp(-stepMs / FLOOR_FALL_MS);
+        double floorRise = 1.0 - Math.exp(-stepMs / FLOOR_RISE_MS);
         int binCount = mags.length;
 
         // Per-band mean magnitude -> log compression -> decaying-peak AGC -> asymmetric smoothing
@@ -470,15 +480,36 @@ public final class MusicAnalyzer {
             }
 
             double e = compress(mean);
-            double decayedPeak = peaks[b] * peakDecay;
-            peaks[b] = Math.max(MIN_PEAK, Math.max(e, decayedPeak));
+            if (e >= peaks[b]) {
+                peaks[b] = Math.max(MIN_PEAK, e);
+                peakHoldMs[b] = 0.0;
+            } else if (peakHoldMs[b] < PEAK_HOLD_MS) {
+                peakHoldMs[b] += stepMs;
+            } else {
+                peaks[b] = Math.max(MIN_PEAK, peaks[b] * peakDecay);
+            }
+
+            if (frameSilent) {
+                floors[b] += (0.0 - floors[b]) * floorFall;
+            } else if (e < floors[b]) {
+                floors[b] += (e - floors[b]) * floorFall;
+            } else {
+                floors[b] += (e - floors[b]) * floorRise;
+            }
+            double floorCap = peaks[b] > MIN_PEAK ? 0.80 * peaks[b] : 0.0;
+            if (floors[b] > floorCap) {
+                floors[b] = floorCap;
+            } else if (floors[b] < 0.0) {
+                floors[b] = 0.0;
+            }
 
             double target;
             if (frameSilent) {
                 target = 0.0;
             } else {
-                double raw = e / peaks[b];
-                target = Renderer.clamp01((raw - 0.15) / 0.85 * gain);
+                double contrast = Renderer.clamp01(
+                        (e - floors[b]) / Math.max(1e-6, peaks[b] - floors[b]));
+                target = Renderer.clamp01(Math.pow(contrast, 1.3) * gain);
             }
 
             double coeff = target > levels[b] ? attack : release;

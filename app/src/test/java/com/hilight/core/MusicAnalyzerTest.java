@@ -132,6 +132,104 @@ public final class MusicAnalyzerTest {
     }
 
     @Test
+    public void broadbandLoudCompressedVisualizerFftShowsDynamicRangeAndDetectsBeats() {
+        MusicAnalyzer analyzer = new MusicAnalyzer(SAMPLE_RATE);
+        int n = 1024;
+        int half = n >> 1;
+        int samplingRateMilliHz = 44_100_000;
+        double binHz = (samplingRateMilliHz / 1000.0) / n;
+
+        double[] minLevel = new double[MusicAnalyzer.BANDS];
+        double[] maxLevel = new double[MusicAnalyzer.BANDS];
+        for (int b = 0; b < MusicAnalyzer.BANDS; b++) {
+            minLevel[b] = 1.0;
+            maxLevel[b] = 0.0;
+        }
+
+        byte[] fft = new byte[n];
+        for (int frame = 0; frame < 250; frame++) {
+            int tMs = frame * 20;
+            double kickEnv = Math.exp(-(tMs % 500) / 75.0);
+            double midEnv = Math.exp(-((tMs + 250) % 500) / 90.0);
+            double hiEnv = Math.exp(-((tMs + 125) % 500) / 80.0);
+
+            fft[0] = (byte) 72;
+            fft[1] = (byte) 72;
+            for (int k = 1; k < half; k++) {
+                double freq = k * binHz;
+                double base = 0.55 + 0.08 * ((k % 5) / 4.0);
+                double amp;
+                if (freq <= 340.0) {
+                    amp = base + 0.30 * kickEnv;
+                } else if (freq <= 2886.0) {
+                    amp = base + 0.27 * midEnv;
+                } else {
+                    amp = base + 0.27 * hiEnv;
+                }
+                int mag = Math.min(127, (int) Math.round(amp * 128.0));
+                fft[2 * k] = (byte) mag;
+                fft[2 * k + 1] = 0;
+            }
+
+            analyzer.pushVisualizerFft(fft, samplingRateMilliHz, 20L);
+            if (frame >= 50) { // ignore initial 1 s warmup
+                MusicAnalyzer.Snapshot s = analyzer.snapshot();
+                for (int b = 0; b < MusicAnalyzer.BANDS; b++) {
+                    double lv = s.level(b);
+                    if (lv < minLevel[b]) {
+                        minLevel[b] = lv;
+                    }
+                    if (lv > maxLevel[b]) {
+                        maxLevel[b] = lv;
+                    }
+                }
+            }
+        }
+
+        MusicAnalyzer.Snapshot snap = analyzer.snapshot();
+        assertFalse("loud broadband visualizer input should not be silent", snap.silent);
+        assertTrue("expected beatCount >= 4, got " + snap.beatCount, snap.beatCount >= 4L);
+        for (int b = 0; b < MusicAnalyzer.BANDS; b++) {
+            double range = maxLevel[b] - minLevel[b];
+            assertTrue("expected band " + b + " dynamic range >= 0.30 (min="
+                    + minLevel[b] + ", max=" + maxLevel[b] + ")", range >= 0.30);
+        }
+    }
+
+    @Test
+    public void quietVisualizerSignalRegistersNonSilentAndLiftsViaAgc() {
+        MusicAnalyzer analyzer = new MusicAnalyzer(SAMPLE_RATE);
+        int n = 1024;
+        int half = n >> 1;
+        int samplingRateMilliHz = 44_100_000;
+        double binHz = (samplingRateMilliHz / 1000.0) / n;
+
+        byte[] fft = new byte[n];
+        for (int k = 1; k < half; k++) {
+            double freq = k * binHz;
+            if (freq >= MusicAnalyzer.MIN_HZ && freq < MusicAnalyzer.MAX_HZ) {
+                fft[2 * k] = (byte) (3 + (k % 8)); // 3..10 out of 128
+                fft[2 * k + 1] = 0;
+            }
+        }
+
+        for (int frame = 0; frame < 150; frame++) {
+            analyzer.pushVisualizerFft(fft, samplingRateMilliHz, 20L);
+        }
+
+        MusicAnalyzer.Snapshot snap = analyzer.snapshot();
+        assertFalse("quiet visualizer signal should not be gated as silent", snap.silent);
+        double maxBand = 0.0;
+        for (int b = 0; b < MusicAnalyzer.BANDS; b++) {
+            if (snap.level(b) > maxBand) {
+                maxBand = snap.level(b);
+            }
+        }
+        assertTrue("expected AGC to lift quiet visualizer signal > 0.5, got " + maxBand,
+                maxBand > 0.5);
+    }
+
+    @Test
     public void higherSensitivityNeverProducesLowerLevel() {
         short[] tone = sinePcm(1000.0, 0.4, 2.0);
         int band1k = bandContaining(1000.0);

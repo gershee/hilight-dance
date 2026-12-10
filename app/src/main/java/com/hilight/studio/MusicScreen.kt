@@ -97,6 +97,14 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
                 ButtonLabel(stringResource(R.string.music_grant_capture))
             }
         }
+        if (active && live.playbackBlocked) {
+            Caption(stringResource(R.string.music_playback_blocked))
+            if (settings.preferPlaybackCapture) {
+                TextButton(onClick = { store.setPreferPlaybackCapture(false) }) {
+                    ButtonLabel(stringResource(R.string.music_use_visualizer))
+                }
+            }
+        }
         if (active && live.micBlocked) Caption(stringResource(R.string.music_mic_blocked))
     }
 
