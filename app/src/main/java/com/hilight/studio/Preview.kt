@@ -11,6 +11,48 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
+ * On-screen stand-in for Music Mode when no session is running: a synthetic 120 BPM track (beats
+ * every 500 ms, a bass-heavy spectrum that sways) drawn by the very same
+ * [com.hilight.core.MusicStyles] code the service uses, so the preview cannot drift from the LEDs.
+ * While a session runs the screen shows the live frames instead.
+ */
+class MusicPreview {
+    private val styles = com.hilight.core.MusicStyles()
+    private var lastStyle: MusicStyle? = null
+
+    fun frame(tMs: Long, settings: MusicSettings): IntArray {
+        if (lastStyle != settings.style) {
+            styles.reset()
+            lastStyle = settings.style
+        }
+        val snap = demoSnapshot(tMs)
+        val raw = styles.frame(
+            settings.style.key, snap, tMs, LED_COUNT, settings.rainbow, settings.color,
+        )
+        // The renderer applies the brightness cap; mirror it here.
+        val cap = settings.clampedBrightness().toDouble()
+        return IntArray(raw.size) { Renderer.scale(raw[it], cap) }
+    }
+
+    companion object {
+        const val DEMO_BEAT_MS = 500L
+
+        fun demoSnapshot(tMs: Long): com.hilight.core.MusicAnalyzer.Snapshot {
+            val beatPhase = (tMs % DEMO_BEAT_MS) / DEMO_BEAT_MS.toDouble()
+            val kick = exp(-beatPhase * 6.0)
+            val levels = DoubleArray(com.hilight.core.MusicAnalyzer.BANDS) { b ->
+                val sway = 0.5 + 0.5 * sin(tMs / 700.0 + b * 0.9)
+                val bassWeight = 1.0 - b / 10.0
+                (0.25 + 0.45 * sway * bassWeight + (if (b < 2) 0.3 * kick else 0.0)).coerceIn(0.0, 1.0)
+            }
+            return com.hilight.core.MusicAnalyzer.Snapshot.of(
+                levels, tMs / DEMO_BEAT_MS + 1, 0.8, 120.0, false,
+            )
+        }
+    }
+}
+
+/**
  * On-screen mirror of the helper's renderer, so the UI can show what the LEDs will do without
  * touching the hardware. Kept deliberately in step with HiLightHelper.render().
  */

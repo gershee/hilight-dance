@@ -1,0 +1,280 @@
+package com.hilight.studio
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.android.awaitFrame
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.sin
+
+/** Music Mode: drive the ring from room audio or the phone's own playback. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
+    val context = LocalContext.current
+    val settings by store.music.collectAsStateWithLifecycle()
+    val active by store.musicActive.collectAsStateWithLifecycle()
+    val live by store.musicLive.collectAsStateWithLifecycle()
+    val lastStop by store.musicLastStop.collectAsStateWithLifecycle()
+    val blocked by store.musicBlocked.collectAsStateWithLifecycle()
+    val status by store.status.collectAsStateWithLifecycle()
+    val activeTransport by store.activeTransport.collectAsStateWithLifecycle()
+    val connected = store.isRendererConnectedForUi(status)
+    fun update(block: (MusicSettings) -> MusicSettings) = store.setMusic(block(settings))
+
+    // ---------------------------------------------------------------- hero + switch
+    PixelCard(tone = 0) {
+        MusicRing(active = active, live = live, settings = settings)
+        PixelToggleRow(
+            title = stringResource(R.string.music_title),
+            subtitle = when {
+                active -> stringResource(
+                    R.string.music_status_live,
+                    stringResource(live.feed.labelRes),
+                    if (live.bpm > 0) stringResource(R.string.music_bpm, live.bpm) else "—",
+                    live.fps,
+                    formatDuration(live.remainingMs.toInt()),
+                )
+                lastStop != null -> stringResource(
+                    R.string.music_status_stopped, stringResource(lastStop!!.labelRes),
+                )
+                else -> stringResource(R.string.music_status_off)
+            },
+            checked = active,
+            onChange = { on ->
+                if (on) store.requestMusicStart(context) else store.stopMusic(MusicStopReason.USER)
+            },
+        )
+        if (active) {
+            Caption(
+                stringResource(
+                    R.string.music_link_line,
+                    stringResource(activeTransport.labelRes),
+                    live.link,
+                )
+            )
+        }
+        if (!connected) {
+            Caption(stringResource(R.string.music_no_renderer))
+            TextButton(onClick = onOpenSetup) { ButtonLabel(stringResource(R.string.live_status_open_setup)) }
+        } else if (activeTransport == Transport.ADB || activeTransport == Transport.ROOT) {
+            Caption(stringResource(R.string.music_adb_note))
+        }
+        blocked?.let { Caption(stringResource(R.string.music_blocked, stringResource(it.shortRes))) }
+        if (active && live.linkOk.not() && live.link == MusicLink.Result.NO_ENDPOINT.code) {
+            Caption(stringResource(R.string.music_no_stream))
+        }
+        if (active && live.visualizerSilent) {
+            Caption(stringResource(R.string.music_visualizer_silent))
+            TextButton(onClick = { store.requestMusicStart(context, requestProjection = true) }) {
+                ButtonLabel(stringResource(R.string.music_grant_capture))
+            }
+        }
+        if (active && live.micBlocked) Caption(stringResource(R.string.music_mic_blocked))
+    }
+
+    // ---------------------------------------------------------------- source
+    PixelCard {
+        SectionTitle(stringResource(R.string.music_source))
+        SegmentedSelector(
+            options = MusicSource.entries,
+            selected = settings.source,
+            label = { stringResource(it.labelRes) },
+            onSelect = { s -> update { it.copy(source = s) } },
+        )
+        Caption(
+            stringResource(
+                when (settings.source) {
+                    MusicSource.MIC -> R.string.music_source_mic_caption
+                    MusicSource.PHONE -> R.string.music_source_phone_caption
+                    MusicSource.BOTH -> R.string.music_source_both_caption
+                }
+            )
+        )
+        if (settings.source != MusicSource.MIC) {
+            ToggleRow(
+                stringResource(R.string.music_prefer_capture),
+                settings.preferPlaybackCapture,
+            ) { v -> update { it.copy(preferPlaybackCapture = v) } }
+            Caption(stringResource(R.string.music_prefer_capture_caption))
+        }
+    }
+
+    // ---------------------------------------------------------------- style
+    PixelCard {
+        SectionTitle(stringResource(R.string.music_style))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MusicStyle.entries.forEach { s ->
+                FilterChip(
+                    selected = settings.style == s,
+                    onClick = { update { it.copy(style = s) } },
+                    label = { Text(stringResource(s.labelRes)) },
+                )
+            }
+        }
+        Caption(stringResource(settings.style.captionRes))
+        if (settings.style.flashes) Caption(stringResource(R.string.music_photosensitive))
+        ToggleRow(stringResource(R.string.music_rainbow), settings.rainbow) { v ->
+            update { it.copy(rainbow = v) }
+        }
+        if (!settings.rainbow) {
+            ColorPicker(settings.color, onColor = { c -> update { it.copy(color = c) } })
+        }
+    }
+
+    // ---------------------------------------------------------------- response
+    PixelCard {
+        SectionTitle(stringResource(R.string.music_response))
+        PixelSlider(
+            label = stringResource(R.string.music_sensitivity),
+            value = settings.sensitivity,
+            range = 0f..1f,
+            onChange = { v -> update { it.copy(sensitivity = v) } },
+            format = { "${(it * 100).toInt()}%" },
+        )
+        PixelSlider(
+            label = stringResource(R.string.music_smoothing),
+            value = settings.smoothing,
+            range = 0f..1f,
+            onChange = { v -> update { it.copy(smoothing = v) } },
+            format = { "${(it * 100).toInt()}%" },
+        )
+        Caption(stringResource(R.string.music_autogain_caption))
+        if (active) LevelBars(live.levels)
+    }
+
+    // ---------------------------------------------------------------- safety
+    PixelCard {
+        SectionTitle(stringResource(R.string.music_safety))
+        PixelSlider(
+            label = stringResource(R.string.music_max_brightness),
+            value = settings.maxBrightness,
+            range = MusicLimits.BRIGHTNESS_MIN..1f,
+            onChange = { v -> update { it.copy(maxBrightness = v) } },
+            format = { "${(it * 100).toInt()}%" },
+        )
+        PixelSlider(
+            label = stringResource(R.string.music_silence_stop),
+            value = settings.silenceStopSec.toFloat(),
+            range = MusicLimits.SILENCE_MIN_S.toFloat()..MusicLimits.SILENCE_MAX_S.toFloat(),
+            onChange = { v -> update { it.copy(silenceStopSec = v.toInt()) } },
+            format = { "${it.toInt()} s" },
+        )
+        var asking by remember { mutableStateOf(false) }
+        ToggleRow(stringResource(R.string.music_long_session), settings.longSession) { wanted ->
+            if (wanted) asking = true else update { it.copy(longSession = false) }
+        }
+        if (settings.longSession) {
+            PixelSlider(
+                label = stringResource(R.string.music_long_session_minutes),
+                value = settings.longSessionMinutes.toFloat(),
+                range = MusicLimits.LONG_SESSION_MIN_MIN.toFloat()..MusicLimits.LONG_SESSION_MAX_MIN.toFloat(),
+                onChange = { v -> update { it.copy(longSessionMinutes = v.toInt()) } },
+                format = { "${it.toInt()} min" },
+            )
+        }
+        Caption(
+            if (settings.longSession) {
+                stringResource(R.string.music_session_long_caption, settings.longSessionMinutes)
+            } else {
+                stringResource(R.string.music_session_short_caption)
+            }
+        )
+        if (asking) {
+            DoubleConfirm(
+                firstTitle = stringResource(R.string.music_long_warn1_title),
+                firstBody = stringResource(R.string.music_long_warn1_body),
+                secondTitle = stringResource(R.string.music_long_warn2_title),
+                secondBody = stringResource(R.string.music_long_warn2_body),
+                confirmLabel = stringResource(R.string.common_i_understand),
+                onConfirmed = {
+                    asking = false
+                    update { it.copy(longSession = true) }
+                },
+                onCancelled = { asking = false },
+            )
+        }
+    }
+}
+
+/** Eight dots around a ring, like the HiLight array: live frames while running, else a demo. */
+@Composable
+private fun MusicRing(active: Boolean, live: MusicLive, settings: MusicSettings) {
+    val preview = remember { MusicPreview() }
+    var t by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(active) {
+        if (active) return@LaunchedEffect
+        val start = System.nanoTime()
+        while (true) {
+            awaitFrame()
+            t = (System.nanoTime() - start) / 1_000_000L
+        }
+    }
+    val frame: List<Int> = if (active) {
+        val cap = settings.clampedBrightness().toDouble()
+        live.frame.map { Renderer.scale(it, cap) }
+    } else {
+        preview.frame(t, settings).toList()
+    }
+    val outline = MaterialTheme.colorScheme.outlineVariant
+    Box(Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.size(170.dp)) {
+            val r = min(size.width, size.height) / 2f - 22.dp.toPx()
+            val c = Offset(size.width / 2f, size.height / 2f)
+            drawCircle(outline, radius = r, center = c, style = Stroke(width = 2.dp.toPx()))
+            val n = frame.size.coerceAtLeast(1)
+            for (i in 0 until n) {
+                // LED 0 at the top, clockwise, matching how the renderer indexes the ring.
+                val a = Math.toRadians(-90.0 + i * 360.0 / n)
+                val p = Offset(c.x + (r * cos(a)).toFloat(), c.y + (r * sin(a)).toFloat())
+                val color = Color(frame[i] or 0xFF000000.toInt())
+                drawCircle(color.copy(alpha = 0.35f), radius = 18.dp.toPx(), center = p)
+                drawCircle(color, radius = 11.dp.toPx(), center = p)
+                drawCircle(outline, radius = 11.dp.toPx(), center = p, style = Stroke(1.dp.toPx()))
+            }
+        }
+        if (!active) Caption(stringResource(R.string.music_demo))
+    }
+}
+
+@Composable
+private fun LevelBars(levels: List<Float>) {
+    val bar = MaterialTheme.colorScheme.primary
+    val track = MaterialTheme.colorScheme.surfaceContainerHighest
+    Row(Modifier.fillMaxWidth().height(56.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        levels.forEach { v ->
+            Canvas(Modifier.weight(1f).height(56.dp)) {
+                drawRect(track)
+                val h = size.height * v.coerceIn(0f, 1f)
+                drawRect(bar, topLeft = Offset(0f, size.height - h), size = size.copy(height = h))
+            }
+        }
+    }
+}

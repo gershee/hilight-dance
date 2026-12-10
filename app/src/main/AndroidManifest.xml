@@ -9,6 +9,12 @@
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Music Mode: audio is captured and analysed in this process only, never stored or sent. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Required by Visualizer on the output mix (session 0). -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <!-- Used only after the user taps Check for updates; there is no background network check. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -97,6 +103,33 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Monitors foreground apps and phone orientation for user-configured HiLight rules" />
+        </service>
+
+        <!-- Music Mode: audio capture + analysis, frames streamed to the renderer -->
+        <service
+            android:name=".MusicService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|mediaProjection" />
+
+        <!-- Invisible trampoline: permission prompt, capture consent and FGS start from foreground -->
+        <activity
+            android:name=".MusicLaunchActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="false"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Quick Settings tile: Music Mode on/off -->
+        <service
+            android:name=".MusicTile"
+            android:exported="true"
+            android:icon="@drawable/hilight_logo"
+            android:label="@string/music_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
         </service>
     </application>
 </manifest>

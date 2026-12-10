@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Music Mode (HiLight Dance fork). English only for now; Japanese falls back to these. -->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+    <string name="tab_music">Music</string>
+    <string name="music_title">Music Mode</string>
+    <string name="music_tile_label">Music</string>
+    <string name="music_status_off">Off. The ring follows room audio or what the phone is playing.</string>
+    <string name="music_status_live">%1$s · %2$s · %3$d fps · %4$s left</string>
+    <string name="music_bpm">%1$d BPM</string>
+    <string name="music_status_stopped">Stopped: %1$s</string>
+    <string name="music_link_line">Renderer: %1$s · stream: %2$s</string>
+    <string name="music_demo">Demo · start Music Mode for live audio</string>
+    <string name="music_no_renderer">No renderer is connected. Music Mode needs Shizuku, root or the adb helper running.</string>
+    <string name="music_adb_note">adb/root helper: frames go over a token-protected local socket. If the ring stays dark, restart the helper from this build, or use Shizuku.</string>
+    <string name="music_no_stream">The running helper does not offer a music stream. Restart it from this build (Setup), or switch to Shizuku.</string>
+    <string name="music_blocked">Held dark by %1$s.</string>
+    <string name="music_visualizer_silent">Media is playing but the system visualizer is delivering nothing. Allow phone-audio capture to use playback capture instead.</string>
+    <string name="music_grant_capture">Allow phone-audio capture</string>
+    <string name="music_mic_blocked">The microphone is delivering pure silence. Android may be withholding it; stop and start Music Mode from this screen.</string>
+    <string name="music_mic_denied">Music Mode needs the microphone permission.</string>
+    <string name="music_start_failed">Could not start Music Mode.</string>
+
+    <string name="music_source">Source</string>
+    <string name="music_source_mic">Mic</string>
+    <string name="music_source_phone">Phone audio</string>
+    <string name="music_source_both">Both</string>
+    <string name="music_source_mic_caption">Room audio through the microphone. Audio never leaves the phone and is not recorded.</string>
+    <string name="music_source_phone_caption">What this phone is playing. Uses the system visualizer first; falls back to playback capture (needs screen-capture consent). Some apps block capture.</string>
+    <string name="music_source_both_caption">Mic and phone audio together; the ring follows whichever is louder.</string>
+    <string name="music_prefer_capture">Use playback capture for phone audio</string>
+    <string name="music_prefer_capture_caption">Asks for screen-capture consent each session, but works where the visualizer returns nothing.</string>
+
+    <string name="music_style">Style</string>
+    <string name="music_style_spectrum">Spectrum</string>
+    <string name="music_style_pulse">Pulse</string>
+    <string name="music_style_burst">Burst</string>
+    <string name="music_style_chase">Chase</string>
+    <string name="music_style_ripple">Ripple</string>
+    <string name="music_style_spectrum_caption">One LED per pitch band, bass to treble (about 40 Hz to 12 kHz); brightness follows each band.</string>
+    <string name="music_style_pulse_caption">The whole ring flashes on each beat and decays.</string>
+    <string name="music_style_burst_caption">Each beat bursts outward from a point on the ring.</string>
+    <string name="music_style_chase_caption">A light spins around the ring at the song\'s tempo and jumps on the beat.</string>
+    <string name="music_style_ripple_caption">Each beat sends a wave around the ring that fades out.</string>
+    <string name="music_photosensitive">Photosensitivity: this style flashes in time with the music. Lower the brightness, or pick Spectrum or Ripple, if flashing light bothers you.</string>
+    <string name="music_rainbow">Rainbow colours</string>
+
+    <string name="music_response">Response</string>
+    <string name="music_sensitivity">Sensitivity</string>
+    <string name="music_smoothing">Smoothing</string>
+    <string name="music_autogain_caption">Each band auto-gains against its own recent peak, so quiet and loud music both fill the ring.</string>
+
+    <string name="music_safety">Safety</string>
+    <string name="music_max_brightness">Brightness cap</string>
+    <string name="music_silence_stop">Stop after silence</string>
+    <string name="music_long_session">Long music session</string>
+    <string name="music_long_session_minutes">Session length</string>
+    <string name="music_session_short_caption">Sessions end after 5 minutes, and the usual duty-cycle guard applies (the ring rests once it has been lit for half of ten minutes).</string>
+    <string name="music_session_long_caption">Sessions end after %1$d minutes. The duty guard is relaxed to 90%%; brightness still tapers under sustained light.</string>
+    <string name="music_long_warn1_title">Run the ring longer?</string>
+    <string name="music_long_warn1_body">Stock HiLight only flashes briefly. There is no published guidance on how long this array may stay lit, so long sessions are at your own risk.</string>
+    <string name="music_long_warn2_title">Long sessions are capped</string>
+    <string name="music_long_warn2_body">A long session still stops on its own (60 minutes at most), after silence, or when you turn it off. Brightness stays capped and tapers under sustained light.</string>
+
+    <string name="music_feed_none">No input</string>
+    <string name="music_feed_mic">Mic</string>
+    <string name="music_feed_visualizer">Phone audio (visualizer)</string>
+    <string name="music_feed_playback">Phone audio (capture)</string>
+
+    <string name="music_stop_user">turned off</string>
+    <string name="music_stop_silence">silence</string>
+    <string name="music_stop_cap">session time limit reached</string>
+    <string name="music_stop_no_renderer">no renderer accepted the music frames</string>
+    <string name="music_stop_no_permission">microphone permission missing</string>
+    <string name="music_stop_capture_failed">audio input could not start</string>
+    <string name="music_stop_master_off">HiLight switched off</string>
+    <string name="music_stop_service_gone">the music service was stopped by Android</string>
+
+    <string name="music_channel_name">Music Mode</string>
+    <string name="music_notification_title">Music Mode is on</string>
+    <string name="music_notification_text">HiLight is following the audio. Nothing is recorded.</string>
+    <string name="music_notification_stop">Stop</string>
+</resources>

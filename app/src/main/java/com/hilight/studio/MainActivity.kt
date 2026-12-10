@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.DisplaySettings
 import androidx.compose.material.icons.rounded.Lightbulb
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -70,9 +71,18 @@ class MainActivity : ComponentActivity() {
         setContent {
             val dynamic by store.dynamicColor.collectAsStateWithLifecycle()
             HiLightTheme(dynamicColor = dynamic) {
-                App(store, startInSetup = intent?.action == OPEN_SETUP_ACTION)
+                App(
+                    store,
+                    startInSetup = intent?.action == OPEN_SETUP_ACTION,
+                    startInMusic = intent?.action == OPEN_MUSIC_ACTION,
+                )
             }
         }
+    }
+
+    companion object {
+        /** Opens straight onto the Music tab (from the music notification). */
+        const val OPEN_MUSIC_ACTION = "com.hilight.studio.OPEN_MUSIC"
     }
 
     /** Without this the app's own notifications are dropped, including the Setup self test. */
@@ -100,6 +110,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class Tab(@StringRes val labelRes: Int, val icon: ImageVector) {
     LIVE(R.string.tab_live, Icons.Rounded.Lightbulb),
+    MUSIC(R.string.tab_music, Icons.Rounded.MusicNote),
     AMBIENT(R.string.tab_style, Icons.Rounded.Tune),
     APPS(R.string.tab_apps, Icons.Rounded.Apps),
     SETUP(R.string.tab_setup, Icons.Rounded.DisplaySettings),
@@ -107,9 +118,17 @@ private enum class Tab(@StringRes val labelRes: Int, val icon: ImageVector) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun App(store: Store, startInSetup: Boolean = false) {
+private fun App(store: Store, startInSetup: Boolean = false, startInMusic: Boolean = false) {
     // saved, so a rotation or a recreated activity does not drop the user back on Live
-    var tabIndex by rememberSaveable { mutableIntStateOf(if (startInSetup) Tab.SETUP.ordinal else 0) }
+    var tabIndex by rememberSaveable {
+        mutableIntStateOf(
+            when {
+                startInSetup -> Tab.SETUP.ordinal
+                startInMusic -> Tab.MUSIC.ordinal
+                else -> 0
+            }
+        )
+    }
     val tab = Tab.entries[tabIndex.coerceIn(0, Tab.entries.lastIndex)]
     val status by store.status.collectAsStateWithLifecycle()
     val active by store.activeTransport.collectAsStateWithLifecycle()
@@ -206,6 +225,7 @@ private fun App(store: Store, startInSetup: Boolean = false) {
                 ) {
                     when (current) {
                         Tab.LIVE -> LiveScreen(store, onOpenSetup = { tabIndex = Tab.SETUP.ordinal })
+                        Tab.MUSIC -> MusicScreen(store, onOpenSetup = { tabIndex = Tab.SETUP.ordinal })
                         Tab.AMBIENT -> AmbientScreen(store)
                         Tab.APPS -> AppRulesScreen(store)
                         Tab.SETUP -> SetupScreen(store)

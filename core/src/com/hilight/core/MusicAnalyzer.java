@@ -100,8 +100,8 @@ public final class MusicAnalyzer {
             this.timeMs = timeMs;
         }
 
-        /** Package-private factory for deterministic unit tests. */
-        static Snapshot of(
+        /** Factory for synthetic snapshots: unit tests, the in-app demo preview, and source mixing. */
+        public static Snapshot of(
                 double[] levels,
                 long beatCount,
                 double beatStrength,

@@ -404,6 +404,29 @@ class Store private constructor(private val app: Context) {
     private val _ambient = MutableStateFlow(loadAmbient())
     val ambient: StateFlow<Ambient> = _ambient.asStateFlow()
 
+    // Music Mode. Declared ahead of init: send() reads these during the very first push.
+    private val _music = MutableStateFlow(loadMusic())
+    val music: StateFlow<MusicSettings> = _music.asStateFlow()
+
+    /** True from the moment capture is running until the session ends, for any reason. */
+    private val _musicActive = MutableStateFlow(false)
+    val musicActive: StateFlow<Boolean> = _musicActive.asStateFlow()
+
+    private val _musicLive = MutableStateFlow(MusicLive())
+    val musicLive: StateFlow<MusicLive> = _musicLive.asStateFlow()
+
+    private val _musicLastStop = MutableStateFlow<MusicStopReason?>(null)
+    val musicLastStop: StateFlow<MusicStopReason?> = _musicLastStop.asStateFlow()
+
+    /** Guard currently holding a running music session dark, if any. */
+    private val _musicBlocked = MutableStateFlow<Suppression?>(null)
+    val musicBlocked: StateFlow<Suppression?> = _musicBlocked.asStateFlow()
+
+    /** Set when a session starts (or its cap is deliberately changed): the next push arms it. */
+    @Volatile private var musicArmPending = false
+    @Volatile private var musicStartedElapsedMs = 0L
+    private val musicLink = MusicLink(app)
+
     private val _presets = MutableStateFlow(loadPresets())
     val presets: StateFlow<List<Preset>> = _presets.asStateFlow()
 
@@ -751,6 +774,8 @@ class Store private constructor(private val app: Context) {
     // ------------------------------------------------------------------ mutations
 
     fun setEnabled(v: Boolean) {
+        // The master switch is the "everything off" control: it ends a music session too.
+        if (!v && _musicActive.value) stopMusic(MusicStopReason.MASTER_OFF)
         _enabled.value = v
         prefs.edit().putBoolean("enabled", v).apply()
         if (!v) cancelAlert()
@@ -1361,6 +1386,121 @@ class Store private constructor(private val app: Context) {
     private inline fun onMain(crossinline block: () -> Unit) {
         main.post {
             runCatching { block() }.onFailure { Log.w(TAG, "notification bookkeeping failed", it) }
+        }
+    }
+
+    // ------------------------------------------------------------------ music mode
+
+    fun setMusic(m: MusicSettings) {
+        val old = _music.value
+        _music.value = m
+        prefs.edit().putString("music", m.toPrefsJson().toString()).apply()
+        if (!_musicActive.value) return
+        if (old.longSession != m.longSession || old.longSessionMinutes != m.longSessionMinutes) {
+            // A deliberate change of the session cap re-arms the renderer window. The app-side cap
+            // still counts from the original start.
+            musicArmPending = true
+        }
+        if (old.maxBrightness != m.maxBrightness || musicArmPending) pushCurrent(arm = true)
+        MusicTile.refresh(app)
+    }
+
+    /**
+     * Starts Music Mode from a UI surface. Always goes through [MusicLaunchActivity] so the
+     * microphone permission prompt, the optional screen-capture consent and the foreground-service
+     * start all happen while one of our activities is visible, which Android requires for a
+     * microphone foreground service.
+     */
+    fun requestMusicStart(ctx: Context, requestProjection: Boolean = false) {
+        val intent = Intent(ctx, MusicLaunchActivity::class.java)
+            .putExtra(MusicLaunchActivity.EXTRA_REQUEST_PROJECTION, requestProjection)
+        if (ctx !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(intent)
+    }
+
+    /** Called by [MusicService] on main once capture is running. */
+    internal fun onMusicServiceStarted() {
+        if (_musicActive.value) return
+        Log.i(TAG, "music: session started (${_music.value.style.key}, ${_music.value.source.key}, " +
+            "cap ${_music.value.sessionMs() / 1000}s)")
+        musicStartedElapsedMs = SystemClock.elapsedRealtime()
+        musicArmPending = true
+        _musicLastStop.value = null
+        _musicActive.value = true
+        pushCurrent(arm = true)
+        MusicTile.refresh(app)
+        HiLightTile.refresh(app)
+    }
+
+    /**
+     * Ends the session and hands the array back. Safe to call more than once and from any path:
+     * the user, the tile, the service's own silence / time-cap checks, or service death.
+     */
+    fun stopMusic(reason: MusicStopReason) {
+        if (Looper.myLooper() != main.looper) {
+            main.post { stopMusic(reason) }
+            return
+        }
+        val wasActive = _musicActive.value
+        _musicActive.value = false
+        musicArmPending = false
+        if (wasActive) {
+            Log.i(TAG, "music: session stopped ($reason)")
+            _musicLastStop.value = reason
+            // The renderer sees ambient leave "music" with no arm, closes the window and runs its
+            // full three-pass black cleanup (or keeps showing the ordinary look if the master
+            // switch is on and its own window is still open).
+            pushCurrent(arm = false)
+        } else if (reason != MusicStopReason.USER) {
+            _musicLastStop.value = reason
+        }
+        _musicLive.value = MusicLive()
+        _musicBlocked.value = null
+        musicLink.closeAsync()
+        MusicService.stop(app)
+        MusicTile.refresh(app)
+        HiLightTile.refresh(app)
+    }
+
+    /** Called by [MusicService.onDestroy]; covers a service the system killed or that failed. */
+    internal fun onMusicServiceGone() {
+        main.post { if (_musicActive.value) stopMusic(MusicStopReason.SERVICE_GONE) }
+    }
+
+    /** The music thread has been joined; closing the stream from here cannot race it. */
+    internal fun closeMusicLinkAfterServiceStop() {
+        musicLink.close()
+    }
+
+    /** Milliseconds left before the app-side session cap stops the music. */
+    fun musicRemainingMs(): Long {
+        if (!_musicActive.value) return 0
+        val elapsed = SystemClock.elapsedRealtime() - musicStartedElapsedMs
+        return (_music.value.sessionMs() - elapsed).coerceAtLeast(0)
+    }
+
+    internal fun updateMusicLive(live: MusicLive) {
+        if (_musicActive.value) _musicLive.value = live
+    }
+
+    /**
+     * Delivers one frame to whichever renderer is currently driving the array. Called on the music
+     * thread at up to 30 Hz; never blocks for long (Shizuku is a one-way binder call, the socket a
+     * small local write, reconnects are rate-limited inside [MusicLink]).
+     */
+    internal fun pushMusicFrame(colors: IntArray): MusicLink.Result {
+        if (!_musicActive.value) return MusicLink.Result.INACTIVE
+        return when (drivingTransport) {
+            Transport.SHIZUKU -> {
+                musicLink.close()
+                if (shizuku.pushMusicFrame(colors)) MusicLink.Result.OK_SHIZUKU
+                else MusicLink.Result.FAILED
+            }
+            Transport.ADB, Transport.ROOT -> musicLink.push(colors)
+            else -> {
+                musicLink.close()
+                MusicLink.Result.NO_RENDERER
+            }
         }
     }
 
@@ -3061,9 +3201,9 @@ class Store private constructor(private val app: Context) {
         pendingManualBlackClearRequestId = requestId
         _manualLedCleanupPending.value = true
         send(
-            enabled = false,
+            enabledRequested = false,
             alert = null,
-            arm = false,
+            armRequested = false,
             manualBlackClearRequestId = requestId,
         )
         return true
@@ -3111,6 +3251,11 @@ class Store private constructor(private val app: Context) {
         val hsv = floatArrayOf((0..359).random().toFloat(), 1f, 1f)
         return android.graphics.Color.HSVToColor(hsv)
     }
+
+    private fun loadMusic(): MusicSettings =
+        prefs.getString("music", null)
+            ?.let { runCatching { MusicSettings.fromJson(JSONObject(it)) }.getOrNull() }
+            ?: MusicSettings()
 
     // ------------------------------------------------------------------ persistence
 
