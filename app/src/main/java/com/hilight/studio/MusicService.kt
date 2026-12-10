@@ -19,6 +19,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.hilight.core.MusicAnalyzer
+import com.hilight.core.MusicShuffle
 import com.hilight.core.MusicStyles
 
 /**
@@ -50,6 +51,9 @@ class MusicService : Service() {
     @Volatile private var configuredSource: MusicSource? = null
     private var configuredPreferPlayback = false
     @Volatile private var visualizerFailed = false
+
+    private val trackState = MusicTrackState()
+    private var media: MusicMedia? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -98,6 +102,10 @@ class MusicService : Service() {
                 Log.i(TAG, "media projection granted for playback capture")
             }
         }
+        if (media == null) {
+            // Only while a session runs: track changes and artwork colours, never stored.
+            media = MusicMedia(this, trackState).also { it.start() }
+        }
         if (loop == null) {
             stopping = false
             loop = Thread(::runLoop, "hilight-music").also { it.start() }
@@ -109,6 +117,8 @@ class MusicService : Service() {
         stopping = true
         loop?.join(1_000)
         loop = null
+        media?.stop()
+        media = null
         releaseInputs()
         projection?.let { p -> runCatching { p.stop() } }
         projection = null
@@ -138,7 +148,9 @@ class MusicService : Service() {
         var lastPublishMs = 0L
         var silentSinceMs = -1L
         var noRendererSinceMs = -1L
-        var lastStyle: MusicStyle? = null
+        var lastStyle: String? = null
+        val shuffle = MusicShuffle(java.util.Random())
+        var wasShuffling = false
         var current: MusicCapture? = null
         var fpsWindowStart = t0
         var fpsCount = 0
@@ -186,13 +198,26 @@ class MusicService : Service() {
                 current = pickInput(settings.source, current)
                 val snap = current?.analyzer?.snapshot() ?: MusicAnalyzer.Snapshot.silence()
 
-                if (lastStyle != settings.style) {
-                    styles.reset()
-                    lastStyle = settings.style
-                }
                 val now = SystemClock.elapsedRealtime()
+                val track = trackState.view()
+                val styleKey = if (settings.shuffle) {
+                    shuffle.configure(settings.shuffleKeys(), settings.shuffleDwellMs())
+                    shuffle.update(now - t0, snap, track.serial).also { wasShuffling = true }
+                } else {
+                    if (wasShuffling) {
+                        shuffle.reset()
+                        wasShuffling = false
+                    }
+                    settings.style.key
+                }
+                if (lastStyle != styleKey) {
+                    styles.reset()
+                    lastStyle = styleKey
+                    Log.i(TAG, "style -> $styleKey" + if (settings.shuffle) " (${shuffle.lastReason()})" else "")
+                }
+                styles.setPalette(track.palette)
                 val frame = styles.frame(
-                    settings.style.key, snap, now - t0, LED_COUNT, settings.rainbow, settings.color,
+                    styleKey, snap, now - t0, LED_COUNT, settings.colorSource.mode(), settings.color,
                 )
                 lastResult = store.pushMusicFrame(frame)
                 frames++
@@ -247,6 +272,9 @@ class MusicService : Service() {
                             remainingMs = store.musicRemainingMs(),
                             visualizerSilent = visualizerSilent,
                             micBlocked = micBlocked,
+                            style = styleKey,
+                            albumColors = track.palette?.toList().orEmpty(),
+                            mediaAccess = track.access,
                         )
                     )
                 }
@@ -255,6 +283,7 @@ class MusicService : Service() {
                     Log.i(
                         TAG,
                         "fps=$fps feed=${current?.feed} link=${lastResult.code} ok=$okFrames/$frames " +
+                            "style=$styleKey art=${track.palette?.size ?: 0} track=${track.serial} " +
                             "silent=${snap.silent} bpm=${snap.bpm.toInt()} beats=${snap.beatCount} " +
                             "rms=${"%.4f".format(snap.loudness)} levels=" +
                             snap.levels.joinToString(",") { "%.2f".format(it) } +

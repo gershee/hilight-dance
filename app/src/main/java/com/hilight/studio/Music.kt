@@ -1,6 +1,7 @@
 package com.hilight.studio
 
 import androidx.annotation.StringRes
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -44,6 +45,27 @@ enum class MusicStyle(
     }
 }
 
+/** Where the ring's colours come from. */
+enum class MusicColorSource(val key: String, @StringRes val labelRes: Int) {
+    /** Hue wheel, as before. */
+    RAINBOW("rainbow", R.string.music_color_rainbow),
+    /** One chosen colour. */
+    SINGLE("single", R.string.music_color_single),
+    /** Palette of the artwork of whatever is playing; rainbow when there is none. */
+    ALBUM("album", R.string.music_color_album);
+
+    companion object {
+        fun of(key: String?) = entries.firstOrNull { it.key == key } ?: RAINBOW
+    }
+
+    /** The matching [com.hilight.core.MusicStyles] colour mode. */
+    fun mode(): Int = when (this) {
+        RAINBOW -> com.hilight.core.MusicStyles.COLOR_RAINBOW
+        SINGLE -> com.hilight.core.MusicStyles.COLOR_SINGLE
+        ALBUM -> com.hilight.core.MusicStyles.COLOR_PALETTE
+    }
+}
+
 /** Which audio path is actually feeding the analyser right now, for the "live source" line. */
 enum class MusicFeed(@StringRes val labelRes: Int) {
     NONE(R.string.music_feed_none),
@@ -64,7 +86,14 @@ enum class MusicStopReason(@StringRes val labelRes: Int) {
     SERVICE_GONE(R.string.music_stop_service_gone),
 }
 
+/** Smooth styles only: flashing ones (Pulse, Burst) have to be added to the bag on purpose. */
+val DEFAULT_SHUFFLE_STYLES: Set<MusicStyle> =
+    setOf(MusicStyle.SPECTRUM, MusicStyle.CHASE, MusicStyle.RIPPLE)
+
 object MusicLimits {
+    const val SHUFFLE_DWELL_DEFAULT_S = 8
+    const val SHUFFLE_DWELL_MIN_S = 4
+    const val SHUFFLE_DWELL_MAX_S = 60
     /** Highest frame rate the array accepts (33 ms minimum update period). */
     const val FRAME_MS = 33L
     /** Session length without the long-session opt-in: the renderer's ordinary ambient ceiling. */
@@ -85,7 +114,7 @@ object MusicLimits {
 data class MusicSettings(
     val source: MusicSource = MusicSource.MIC,
     val style: MusicStyle = MusicStyle.SPECTRUM,
-    val rainbow: Boolean = true,
+    val colorSource: MusicColorSource = MusicColorSource.RAINBOW,
     val color: Int = 0xFF7C4DFF.toInt(),
     /** 0..1; maps to the analyser's gain. */
     val sensitivity: Float = 0.5f,
@@ -100,7 +129,26 @@ data class MusicSettings(
     val silenceStopSec: Int = MusicLimits.SILENCE_DEFAULT_S,
     /** Phone audio: prefer playback capture (screen-capture consent) over the Visualizer. */
     val preferPlaybackCapture: Boolean = false,
+    /** Switch styles by itself on musical events (phrase boundaries, track changes). */
+    val shuffle: Boolean = false,
+    /** The shuffle bag. Never empty. Flashing styles are opt-in. */
+    val shuffleStyles: Set<MusicStyle> = DEFAULT_SHUFFLE_STYLES,
+    /** Minimum time on one style before shuffle may switch. */
+    val shuffleDwellSec: Int = MusicLimits.SHUFFLE_DWELL_DEFAULT_S,
 ) {
+    val rainbow: Boolean get() = colorSource == MusicColorSource.RAINBOW
+
+    /** Shuffle bag as style keys, in declaration order so the order is stable. */
+    fun shuffleKeys(): List<String> =
+        MusicStyle.entries.filter { it in shuffleStyles }.map { it.key }.ifEmpty { listOf(style.key) }
+
+    fun shuffleDwellMs(): Long = shuffleDwellSec.coerceIn(
+        MusicLimits.SHUFFLE_DWELL_MIN_S, MusicLimits.SHUFFLE_DWELL_MAX_S,
+    ) * 1000L
+
+    /** True when the user's choices can put a flashing style on the ring. */
+    fun mayFlash(): Boolean = if (shuffle) shuffleStyles.any { it.flashes } else style.flashes
+
     /** The hard session length the app enforces (and asks the renderer to enforce too). */
     fun sessionMs(): Long =
         if (longSession) {
@@ -128,7 +176,8 @@ data class MusicSettings(
     fun toPrefsJson(): JSONObject = JSONObject().apply {
         put("source", source.key)
         put("style", style.key)
-        put("rainbow", rainbow)
+        put("colorSource", colorSource.key)
+        put("rainbow", rainbow) // kept so an older build reading the same prefs still works
         put("color", color.toUInt().toLong())
         put("sensitivity", sensitivity.toDouble())
         put("smoothing", smoothing.toDouble())
@@ -137,6 +186,9 @@ data class MusicSettings(
         put("longSessionMinutes", longSessionMinutes)
         put("silenceStopSec", silenceStopSec)
         put("preferPlaybackCapture", preferPlaybackCapture)
+        put("shuffle", shuffle)
+        put("shuffleStyles", JSONArray(MusicStyle.entries.filter { it in shuffleStyles }.map { it.key }))
+        put("shuffleDwellSec", shuffleDwellSec)
     }
 
     companion object {
@@ -146,7 +198,13 @@ data class MusicSettings(
             return MusicSettings(
                 source = MusicSource.of(o.optString("source", d.source.key)),
                 style = MusicStyle.of(o.optString("style", d.style.key)),
-                rainbow = o.optBoolean("rainbow", d.rainbow),
+                colorSource = if (o.has("colorSource")) {
+                    MusicColorSource.of(o.optString("colorSource"))
+                } else if (o.optBoolean("rainbow", true)) {
+                    MusicColorSource.RAINBOW
+                } else {
+                    MusicColorSource.SINGLE
+                },
                 color = o.optLong("color", d.color.toUInt().toLong()).toInt(),
                 sensitivity = o.optDouble("sensitivity", d.sensitivity.toDouble())
                     .toFloat().coerceIn(0f, 1f).let { if (it.isNaN()) d.sensitivity else it },
@@ -163,7 +221,19 @@ data class MusicSettings(
                 silenceStopSec = o.optInt("silenceStopSec", d.silenceStopSec)
                     .coerceIn(MusicLimits.SILENCE_MIN_S, MusicLimits.SILENCE_MAX_S),
                 preferPlaybackCapture = o.optBoolean("preferPlaybackCapture", false),
+                shuffle = o.optBoolean("shuffle", false),
+                shuffleStyles = parseShuffleStyles(o.optJSONArray("shuffleStyles")),
+                shuffleDwellSec = o.optInt("shuffleDwellSec", d.shuffleDwellSec)
+                    .coerceIn(MusicLimits.SHUFFLE_DWELL_MIN_S, MusicLimits.SHUFFLE_DWELL_MAX_S),
             )
+        }
+
+        /** Unknown keys are dropped; an absent or empty bag means the default bag. */
+        private fun parseShuffleStyles(a: JSONArray?): Set<MusicStyle> {
+            if (a == null) return DEFAULT_SHUFFLE_STYLES
+            val keys = (0 until a.length()).map { a.optString(it) }
+            return MusicStyle.entries.filter { it.key in keys }.toSet()
+                .ifEmpty { DEFAULT_SHUFFLE_STYLES }
         }
     }
 }
@@ -184,4 +254,10 @@ data class MusicLive(
     val visualizerSilent: Boolean = false,
     /** Microphone delivering exact digital zeros: Android is withholding it (background start). */
     val micBlocked: Boolean = false,
+    /** The style on the ring right now (differs from the setting while shuffle is on). */
+    val style: String = "",
+    /** Artwork palette in use, empty when none (rainbow fallback). */
+    val albumColors: List<Int> = emptyList(),
+    /** Notification access is what lets us see the playing track; false = denied or off. */
+    val mediaAccess: Boolean = true,
 )

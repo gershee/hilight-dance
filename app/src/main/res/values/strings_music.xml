@@ -42,7 +42,23 @@
     <string name="music_style_chase_caption">A light spins around the ring at the song\'s tempo and jumps on the beat.</string>
     <string name="music_style_ripple_caption">Each beat sends a wave around the ring that fades out.</string>
     <string name="music_photosensitive">Photosensitivity: this style flashes in time with the music. Lower the brightness, or pick Spectrum or Ripple, if flashing light bothers you.</string>
-    <string name="music_rainbow">Rainbow colours</string>
+    <string name="music_photosensitive_shuffle">Photosensitivity: Pulse and Burst flash in time with the music, and Shuffle can switch to them. Untick them in the bag, or lower the brightness, if flashing light bothers you.</string>
+
+    <string name="music_colors">Colours</string>
+    <string name="music_color_rainbow">Rainbow</string>
+    <string name="music_color_single">Single colour</string>
+    <string name="music_color_album">Album art</string>
+    <string name="music_color_album_caption">Colours from the cover of whatever is playing, drifting around the ring faster as the music gets louder. Rainbow when nothing is playing or the track has no colourful cover.</string>
+    <string name="music_album_now">Palette from the playing track:</string>
+    <string name="music_album_none">No cover colours right now (nothing playing, or no usable art): showing rainbow.</string>
+    <string name="music_album_no_access">Album art needs notification access (the same switch notification rules use), so HiLight can see which track is playing.</string>
+    <string name="music_album_open_setup">Open Setup</string>
+
+    <string name="music_shuffle">Shuffle styles</string>
+    <string name="music_shuffle_caption">Switches style by itself at phrase changes (a lasting jump or drop in energy) and when the track changes. Never repeats the same style twice in a row.</string>
+    <string name="music_shuffle_bag">Styles in the shuffle</string>
+    <string name="music_shuffle_dwell">Minimum time on a style</string>
+    <string name="music_shuffle_now">Now showing: %1$s</string>
 
     <string name="music_response">Response</string>
     <string name="music_sensitivity">Sensitivity</string>

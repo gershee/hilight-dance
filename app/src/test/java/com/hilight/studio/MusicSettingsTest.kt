@@ -14,7 +14,7 @@ class MusicSettingsTest {
         val s = MusicSettings(
             source = MusicSource.BOTH,
             style = MusicStyle.RIPPLE,
-            rainbow = false,
+            colorSource = MusicColorSource.SINGLE,
             color = 0xFF00E676.toInt(),
             sensitivity = 0.8f,
             smoothing = 0.2f,
@@ -23,6 +23,9 @@ class MusicSettingsTest {
             longSessionMinutes = 45,
             silenceStopSec = 60,
             preferPlaybackCapture = true,
+            shuffle = true,
+            shuffleStyles = setOf(MusicStyle.PULSE, MusicStyle.RIPPLE),
+            shuffleDwellSec = 15,
         )
         val back = MusicSettings.fromJson(JSONObject(s.toPrefsJson().toString()))
         assertEquals(s.copy(longSession = false), back)
@@ -53,6 +56,62 @@ class MusicSettingsTest {
             MusicLimits.LONG_SESSION_MAX_MIN * 60_000L,
             MusicSettings(longSession = true, longSessionMinutes = 500).sessionMs(),
         )
+    }
+
+    @Test
+    fun `colour source migrates from the old rainbow flag and album art round trips`() {
+        assertEquals(
+            MusicColorSource.SINGLE,
+            MusicSettings.fromJson(JSONObject("""{"rainbow":false}""")).colorSource,
+        )
+        assertEquals(
+            MusicColorSource.RAINBOW,
+            MusicSettings.fromJson(JSONObject("""{"rainbow":true}""")).colorSource,
+        )
+        assertEquals(MusicColorSource.RAINBOW, MusicSettings.fromJson(JSONObject("{}")).colorSource)
+        val album = MusicSettings(colorSource = MusicColorSource.ALBUM)
+        val back = MusicSettings.fromJson(JSONObject(album.toPrefsJson().toString()))
+        assertEquals(MusicColorSource.ALBUM, back.colorSource)
+        // A garbage value falls back to rainbow rather than to something surprising.
+        assertEquals(
+            MusicColorSource.RAINBOW,
+            MusicSettings.fromJson(JSONObject("""{"colorSource":"disco"}""")).colorSource,
+        )
+        assertEquals(com.hilight.core.MusicStyles.COLOR_PALETTE, MusicColorSource.ALBUM.mode())
+        assertEquals(com.hilight.core.MusicStyles.COLOR_SINGLE, MusicColorSource.SINGLE.mode())
+        assertEquals(com.hilight.core.MusicStyles.COLOR_RAINBOW, MusicColorSource.RAINBOW.mode())
+    }
+
+    @Test
+    fun `shuffle defaults to off with only the non flashing styles in the bag`() {
+        val d = MusicSettings()
+        assertFalse(d.shuffle)
+        assertEquals(setOf(MusicStyle.SPECTRUM, MusicStyle.CHASE, MusicStyle.RIPPLE), d.shuffleStyles)
+        assertEquals(8_000L, d.shuffleDwellMs())
+        assertFalse(d.shuffleStyles.any { it.flashes })
+        assertFalse(d.mayFlash())
+        // Opting a flashing style into the bag brings the photosensitivity note back.
+        assertTrue(d.copy(shuffle = true, shuffleStyles = setOf(MusicStyle.BURST)).mayFlash())
+        assertFalse(d.copy(shuffle = false, shuffleStyles = setOf(MusicStyle.BURST)).mayFlash())
+    }
+
+    @Test
+    fun `shuffle settings are bounded and an empty or unknown bag falls back to the default`() {
+        val back = MusicSettings.fromJson(
+            JSONObject("""{"shuffle":true,"shuffleStyles":["strobe","laser"],"shuffleDwellSec":1}""")
+        )
+        assertTrue(back.shuffle)
+        assertEquals(DEFAULT_SHUFFLE_STYLES, back.shuffleStyles)
+        assertEquals(MusicLimits.SHUFFLE_DWELL_MIN_S, back.shuffleDwellSec)
+        assertEquals(
+            MusicLimits.SHUFFLE_DWELL_MAX_S,
+            MusicSettings.fromJson(JSONObject("""{"shuffleDwellSec":99999}""")).shuffleDwellSec,
+        )
+        assertEquals(DEFAULT_SHUFFLE_STYLES, MusicSettings.fromJson(JSONObject("""{"shuffleStyles":[]}""")).shuffleStyles)
+        val mixed = MusicSettings.fromJson(JSONObject("""{"shuffleStyles":["burst","nope","spectrum"]}"""))
+        assertEquals(setOf(MusicStyle.BURST, MusicStyle.SPECTRUM), mixed.shuffleStyles)
+        // Keys come out in declaration order, whatever order they were stored in.
+        assertEquals(listOf("spectrum", "burst"), mixed.shuffleKeys())
     }
 
     @Test

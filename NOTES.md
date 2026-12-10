@@ -1,0 +1,226 @@
+# HiLight Dance — Music Mode fork of HiLight Studio
+
+Fork of DhananjayBhosale/hilight-studio (MIT) at upstream `d9cf449` (1.0.19-rc.1).
+Branch `music-mode`. Version `1.0.19-dance.2` (versionCode 23). App label "HiLight Dance".
+All Music Mode code is new and written for this fork; nothing was copied from the GPL-3.0
+projects (HilightLink, hilight-plus).
+
+## What was built
+
+Music Mode drives the Pixel 11 Pro back ring (8 RGB LEDs) from audio:
+
+- **Sources**: Mic (room audio, `AudioRecord`, UNPROCESSED source when the device offers it),
+  Phone audio (`Visualizer` on session 0 first; `AudioPlaybackCapture` via MediaProjection
+  consent when the Visualizer delivers nothing while media plays, or when the user prefers it),
+  Both (follows whichever is louder after auto-gain, 1 s hysteresis; a silent input always
+  yields). The live source is shown on the Music tab and the tile subtitle.
+- **DSP** (`core/MusicAnalyzer.java`, pure Java): Hann + radix-2 FFT (1024/512 hop @ 44.1 kHz),
+  8 log-spaced bands 40 Hz–12 kHz, log compression, per-band auto-gain against a 4 s decaying
+  peak (with a floor so hiss is not amplified), Sensitivity (gain) and Smoothing (asymmetric
+  attack/release), silence gate, onset detection = half-wave spectral flux on 40–180 Hz against
+  an adaptive mean + 1.5·σ threshold over ~1 s with a 250 ms refractory, tempo = median of the
+  last 8 inter-onset intervals.
+- **Styles** (`core/MusicStyles.java`): Spectrum (one LED per band, rainbow or one colour),
+  Pulse (whole ring flash + decay, bass glow), Burst (outward burst from a rotating origin),
+  Chase (comet at tempo, one lap per two beats, jumps on beats), Ripple (each beat spawns a
+  fading wave, additive, Chroma-style). Rainbow vs single colour for all.
+- **Colour source** (1.0.19-dance.2; Music tab → Colours): Rainbow / Single colour / Album art,
+  applies to every style above. Album art = Hue-Sync-style: the cover palette is a circular
+  gradient whose phase advances with audio energy (about 0.02 cycles/s in quiet to 0.47
+  cycles/s at full energy), so the colours travel around the ring faster as the music gets
+  louder. A palette change cross-fades over 1.2 s. With no palette (nothing playing, no or
+  grey/black/white art, notification access missing) it falls back to a drifting rainbow.
+  Palette: `core/AlbumPalette.java` (own code, no androidx.palette): 48x48 reduction, pixels with
+  alpha>=128, S>=0.25, V>=0.2, 12 hue bins weighted by S·V, up to 4 bins at least 60° apart and
+  at least 8 % of the strongest, circular-mean hue, boosted to S>=0.75, V=1 for the LEDs; one-
+  or two-hue covers are topped up to 3 colours with ±28° neighbours so something still moves.
+  Track source: `MusicMedia.kt` watches `MediaSessionManager.getActiveSessions` using the
+  existing `NotificationTrigger` listener component, so it needs the notification-access switch
+  the app already asks for (no new permission). Only while a music session runs; reads the
+  track tags (identity only) and the cover bitmap (or a local `content:`/`file:` art URI, never
+  the network); nothing is stored. Picks the session that is playing; paused/none → rainbow.
+- **Shuffle** (Music tab → Shuffle styles): `core/MusicShuffle.java`. Switches style on (1) track
+  change (MediaSession track key changes; art arriving late for the same track is not a change),
+  (2) a sustained energy surge or drop = phrase boundary: fast EMA (1.5 s) vs slow EMA (12 s) of
+  mean band level, surge when fast > 1.35·slow + 0.04, drop when fast < 0.65·slow − 0.04, held
+  for 1.5 s, 6 s warm-up, 4 s re-arm lockout, silence ignored. Shuffle bag: every style once per
+  cycle in random order, never the same style twice in a row (also across the refill), minimum
+  dwell (default 8 s, 4–60 s in the UI); an event inside the dwell is held and fires the moment
+  it elapses. Bag is user-selectable (never empty); default bag is Spectrum, Chase, Ripple —
+  Pulse and Burst (the flashing ones) must be ticked on purpose, and the photosensitivity note
+  shows whenever the bag can reach them. Shuffle off → the chosen style, shuffle state reset.
+- **Transport**: frames are computed in the app (which holds RECORD_AUDIO) and pushed at
+  ≤30 Hz (33 ms). Shizuku: new one-way binder call `pushMusicFrame(int[])`. adb/root helper:
+  new token-authenticated loopback socket (127.0.0.1, ephemeral port, random 128-bit token
+  published in the helper status file inside the app's private external dir).
+- **Renderer side** (`Engine.java`): ambient `{"mode":"music"}` shows the latest streamed
+  frame through the existing SafetyGuard + dim + a brightness cap from the document. A stream
+  with no frame for 750 ms is "dead": dark + full three-pass black cleanup. Short dark troughs
+  in a live stream release the session the same way upstream pulse/blink troughs do. Leaving
+  music without a new arm closes the window so the normal look cannot inherit it.
+- **Quick Settings tile** "Music" (separate from the upstream HiLight tile).
+- **Safety**: default session cap 5 min under the normal duty guard (50 % of 10 min). Explicit
+  two-step opt-in "Long music session": 10–60 min (default 30), renderer duty relaxed to 90 %
+  with the sustained-light taper still on; the opt-in is never restored after an app restart.
+  Global brightness cap (default 70 %, floor 5 % enforced by the renderer). Auto-stop after
+  N s of silence (default 20 s), after 15 s with no renderer accepting frames, at the session
+  cap, when the master switch goes off, or when the service dies. Photosensitivity note on
+  Pulse and Burst. Quiet hours / Battery Saver / low-battery still hold music dark;
+  screen-off-only and face-down-only do not (music is a deliberate foreground action).
+- **Privacy rule gate**: every state document carries `selfPackage`; the renderer drops this
+  app's own mic/camera app-op activity before privacy rules see it, so Music Mode never trips
+  a "microphone in use" rule.
+
+## File map
+
+Core (shared by app, Shizuku service and adb/root helper):
+- `core/src/com/hilight/core/MusicAnalyzer.java` — NEW, DSP
+- `core/src/com/hilight/core/MusicStyles.java` — NEW, frame styles (dance.2: colour modes,
+  `setPalette`, cross-fade)
+- `core/src/com/hilight/core/AlbumPalette.java` — NEW (dance.2), palette extraction + gradient
+- `core/src/com/hilight/core/MusicShuffle.java` — NEW (dance.2), style shuffle
+- `core/src/com/hilight/core/MusicFrameServer.java` — NEW, loopback server + client codec
+- `core/src/com/hilight/core/Engine.java` — music frame path, long-session guard, window close
+  on leaving music, privacy self-filter, status fields (`musicFramesReceived`,
+  `musicFrameAgeMs`, `musicLongSession`)
+- `core/src/com/hilight/core/AdbHelper.java` — starts the music socket, publishes
+  `musicPort`/`musicToken`/`musicStreamFrames` in helper_status.json, stops it on shutdown
+- `core/src/com/hilight/core/Renderer.java` — `music` mode renders nothing on its own
+
+App:
+- `app/src/main/aidl/.../IHiLightService.aidl` — `oneway void pushMusicFrame(in int[]) = 5`
+- `HiLightUserService.java` — implements it
+- `Music.kt` — NEW: settings, enums, limits, live state
+- `MusicCapture.kt` — NEW: mic / playback-capture (`PcmCapture`) and `VisualizerCapture`
+- `MusicService.kt` — NEW: FGS (microphone|mediaProjection), 30 fps loop, stop rules, logging
+  (dance.2: starts `MusicMedia`, runs shuffle, feeds the palette to the styles)
+- `MusicMedia.kt` — NEW (dance.2): MediaSession watcher + `MusicTrackState` / `MusicTrackKey`
+- `MusicLaunchActivity.kt` — NEW: invisible trampoline (permission, capture consent, FGS start)
+- `MusicLink.kt` — NEW: socket client with rate-limited reconnect
+- `MusicTile.kt` — NEW: QS tile
+- `MusicScreen.kt` — NEW: Music tab (live ring, level bars, all controls)
+- `Preview.kt` — `MusicPreview` demo (same core MusicStyles code as the LEDs)
+- `Store.kt` — music state, start/stop, frame routing, document override, arm-once rule
+- `Bridge.kt` — `ambientOverride` / `selfPackage` in the state doc, music endpoint parsing
+- `Backends.kt` — `ShizukuBackend.pushMusicFrame`
+- `MainActivity.kt` — Music tab, `OPEN_MUSIC` intent action
+- `AndroidManifest.xml` — RECORD_AUDIO, MODIFY_AUDIO_SETTINGS, FGS microphone/mediaProjection,
+  MusicService, MusicLaunchActivity, MusicTile
+- `res/values/strings_music.xml` — NEW (English only), `strings.xml` app name
+- `app/build.gradle.kts` — version bump
+
+Tests (new): `EngineMusicTest` (11), `MusicAnalyzerTest` (10), `MusicStylesTest` (7),
+`MusicFrameServerTest` (5), `MusicSettingsTest` (10), and for dance.2 `AlbumPaletteTest` (7),
+`MusicShuffleTest` (7), `MusicStylesPaletteTest` (6), `MusicTrackStateTest` (8).
+Settings: `rainbow` boolean replaced by `colorSource` (old prefs migrate: rainbow=false →
+Single colour); new `shuffle`, `shuffleStyles`, `shuffleDwellSec`. Strings in `strings_music.xml`.
+
+## Install
+
+APK: `dist/hilight-dance-debug.apk` (debug-signed).
+
+The package id is unchanged (`com.hilight.studio`) because the adb/root helper paths, the
+Shizuku process name and the setup commands are all keyed to it. Consequences:
+- If upstream HiLight Studio is installed, **uninstall it first** (signatures differ, so the
+  update is refused). Its settings are lost; export rules first (Setup → backup) if wanted.
+- Only one of the two can be installed at a time.
+
+```
+adb install -r dist/hilight-dance-debug.apk
+```
+or copy the APK to the phone and open it (allow "install unknown apps" for your file manager).
+
+### Pairing: Shizuku (recommended for Music Mode)
+1. Install Shizuku, start it via Wireless debugging (Settings → Developer options → Wireless
+   debugging; Shizuku → Pairing, then Start). Restart it after every reboot.
+2. Open HiLight Dance → Setup → choose Shizuku (or Auto) → approve the Shizuku prompt.
+3. The top pill should read "Connected · 8 LEDs · Shizuku".
+
+### Pairing: adb helper (computer or on-device wireless adb)
+Run the command shown in Setup (unchanged from upstream). The helper now also opens the music
+socket; its log is `/data/local/tmp/hilight.log` and should contain
+`music stream listening on 127.0.0.1:<port>`. A helper started from an older APK will not have
+the socket; restart it from this build.
+
+## How to test (first things first)
+
+Logs: `adb logcat -s HiLightMusic HiLightCore HiLightStore`. The service logs a line every 5 s:
+`fps=30 feed=MIC link=shizuku ok=150/150 silent=false bpm=... levels=...`.
+
+1. **Shizuku + Mic + Spectrum first.** Music tab → Source Mic → Style Spectrum → toggle on →
+   grant the mic permission. Play music in the room. Expect the ring to light per band, and
+   `link=shizuku ok=N/N` in the log. Clap/talk near the phone to see high bands move.
+2. **Stop cleanly.** Toggle off, use the notification "Stop", and the QS tile. Each time the ring
+   must go dark within ~1 s and `HiLightCore` must log "released HiLight to the system".
+   Also try: kill the app from Recents / `adb shell am force-stop com.hilight.studio` while
+   lit → the ring must go dark within ~1 s (stale-stream cleanup in the renderer).
+3. **Silence auto-stop.** Set "Stop after silence" to 5 s, stop the music, wait → session ends,
+   status shows "Stopped: silence".
+4. **Beat styles.** Pulse, Burst, Chase, Ripple with a song with a clear kick. Check the BPM on
+   the Music tab is plausible (needs 3+ beats). If beats are missed, raise Sensitivity.
+5. **Phone audio.** Source Phone audio, play from YouTube Music/Spotify on the phone.
+   Status line shows "Phone audio (visualizer)". If the ring stays dark and the tab says the
+   visualizer delivers nothing, tap "Allow phone-audio capture" (screen-capture consent) →
+   status shows "Phone audio (capture)". Some apps block capture (they just contribute silence).
+6. **Both.** Play phone audio, then talk/clap: it should follow the louder source.
+7. **Tile.** Add the "Music" tile (QS edit). Tap on → panel collapses, Music starts; tap off.
+8. **Long session.** Enable "Long music session" (two confirmations), pick 10 min, check it
+   auto-stops at 10 min ("session time limit reached").
+9. **adb helper** (if wanted): start the helper from Setup, select ADB transport, start Music
+   Mode, check the log shows `music stream: connected` and `link=socket`.
+10. **Privacy rule gate**: if you have a "microphone in use" privacy rule, it must NOT fire for
+    Music Mode, but should still fire for another app (e.g. Recorder).
+11. **Album art colours.** Setup: notification access on (Music tab → Colours → Album art shows
+    "needs notification access" with a button if it is off). Play a track with a colourful cover
+    in Spotify / YouTube Music, start Music Mode (any style, mic or phone audio), Colours →
+    Album art. Expect the swatches under the selector to match the cover and the ring to use only
+    those hues, moving faster when loud. Log line gains `art=<n>` (palette size) and
+    `track=<serial>`. Pause → ring falls back to rainbow; resume → cover colours cross-fade in.
+    Grey/black-and-white cover or a podcast with no art → rainbow.
+12. **Shuffle.** Turn on Shuffle styles, keep the default bag, play a song with a clear
+    verse/chorus structure. Log shows `style -> chase (surge)` etc.; a skipped track logs
+    `(track)`. Never two identical styles in a row and never faster than the dwell. Tick Pulse /
+    Burst only if flashing is OK for you.
+
+## Known risks / unverified (no hardware here)
+
+- **Nothing was run on a device.** Everything is unit-tested on the JVM (DSP on synthetic
+  signals, frame styles, renderer music path against the fake LightsBackend, socket protocol,
+  settings/state doc), but capture, binder and LED behaviour on the Pixel 11 Pro are untested.
+- **Visualizer(0) on Android 17**: deprecated for the global mix; may throw, return zeros, or
+  need privileges. Handled: failure or 4 s of zeros while `isMusicActive()` → offer/auto-use
+  playback capture. Playback capture needs consent every session and is blocked by apps that
+  set `allowAudioPlaybackCapture=false`.
+- **ADB/root streaming**: the loopback TCP socket between an app and a shell-uid server is
+  expected to be allowed by SELinux (shell can `nc -l`; apps can connect to localhost) but is
+  unverified on Android 17. If it fails, the tab says "no-stream"/"failed"; use Shizuku.
+- **Session churn**: dark troughs (Pulse/Burst between beats) close and reopen the LightsService
+  session, same as upstream's pulse/blink. If this flickers or lags on hardware, the fix is to
+  hold the session through short troughs in `Engine` (one-line policy change).
+- **Tile start** uses an invisible activity (panel collapses) because Android blocks starting
+  microphone capture from the background. If Android still withholds the mic (pure zeros),
+  the tab shows a warning; start from the app instead.
+- **Safety numbers** (5 min default, 30/60 min long session, 90 % duty, 750 ms stale) are
+  conservative guesses; there is no published thermal/LED guidance for this array.
+- Strings are English only (Japanese UI falls back to English for Music Mode).
+- Package id unchanged → cannot coexist with upstream HiLight Studio.
+- **Album art / track change (dance.2, untested on device)**: depends on Android 17 still
+  letting a notification listener call `MediaSessionManager.getActiveSessions` (it does through
+  Android 16) and on the player putting a bitmap (or a `content:` URI) in the session metadata;
+  apps that only ship a network art URL give no palette → rainbow. Art often arrives a moment
+  after the title; the palette updates when it does (no track-change event for that). Some
+  players publish several sessions; the first one that is PLAYING wins.
+- **Shuffle thresholds** (1.35x / 0.65x, 1.5 s hold, 8 s dwell) are tuned on synthetic energy
+  curves only; if it switches too often/rarely on real songs they are constants at the top of
+  `MusicShuffle.java`. Style switches are hard cuts (state of the old style is reset, no fade).
+
+## Build
+
+JDK 21 + Android SDK platform 37.0 / build-tools 36.1.0 (local toolchain used:
+`~/projects/.toolchain`, see `env.sh`).
+
+```
+source ~/projects/.toolchain/env.sh
+./gradlew :app:testDebugUnitTest :app:build :app:lint
+cp app/build/outputs/apk/debug/app-debug.apk dist/hilight-dance-debug.apk
+```

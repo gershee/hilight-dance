@@ -26,8 +26,10 @@ class MusicPreview {
             lastStyle = settings.style
         }
         val snap = demoSnapshot(tMs)
+        // Album art needs a playing track, so the idle demo shows a sample palette instead.
+        styles.setPalette(DEMO_PALETTE)
         val raw = styles.frame(
-            settings.style.key, snap, tMs, LED_COUNT, settings.rainbow, settings.color,
+            settings.style.key, snap, tMs, LED_COUNT, settings.colorSource.mode(), settings.color,
         )
         // The renderer applies the brightness cap; mirror it here.
         val cap = settings.clampedBrightness().toDouble()
@@ -36,6 +38,9 @@ class MusicPreview {
 
     companion object {
         const val DEMO_BEAT_MS = 500L
+
+        /** Sample "cover" colours for the idle demo: magenta, orange, teal. */
+        val DEMO_PALETTE = intArrayOf(0xFFE91E8C.toInt(), 0xFFFF8F00.toInt(), 0xFF00BFA5.toInt())
 
         fun demoSnapshot(tMs: Long): com.hilight.core.MusicAnalyzer.Snapshot {
             val beatPhase = (tMs % DEMO_BEAT_MS) / DEMO_BEAT_MS.toDouble()

@@ -7,6 +7,11 @@ import java.util.Iterator;
 /**
  * Stateful, deterministic LED frame generator driven by {@link MusicAnalyzer.Snapshot} frames.
  *
+ * <p>Supports three colour sources: per-style rainbow hues ({@link #COLOR_RAINBOW}), a single
+ * fixed tint ({@link #COLOR_SINGLE}), or a rotating circular gradient sampled from an album
+ * artwork palette ({@link #COLOR_PALETTE}, falling back to a drifting rainbow when no palette is
+ * set, with a 1200 ms cross-fade on palette changes).
+ *
  * <p>All returned colours are full-brightness ARGB ints with alpha {@code 0xFF}
  * ({@code 0xFF000000} = black); the caller applies any global brightness cap.
  * Time advances exclusively from the caller-supplied {@code tMs} argument.
@@ -28,6 +33,15 @@ public final class MusicStyles {
     /** Additive overlapping circular waves spawned by consecutive beats. */
     public static final String RIPPLE = "ripple";
 
+    /** Per-style rainbow hue colour source. */
+    public static final int COLOR_RAINBOW = 0;
+
+    /** Single fixed colour tint source. */
+    public static final int COLOR_SINGLE = 1;
+
+    /** Album artwork palette gradient source (falls back to rainbow when unset). */
+    public static final int COLOR_PALETTE = 2;
+
     private static final int BLACK = 0xFF000000;
     private static final long MAX_DT_MS = 500L;
     private static final double PULSE_DECAY_MS = 180.0;
@@ -36,6 +50,8 @@ public final class MusicStyles {
     private static final long RIPPLE_EXPIRE_MS = 1400L;
     private static final int MAX_WAVES = 6;
     private static final double DEFAULT_BPM = 120.0;
+    private static final int MAX_PALETTE_COLORS = 5;
+    private static final long PALETTE_FADE_MS = 1200L;
 
     private static final class Wave {
         final long startT;
@@ -70,6 +86,19 @@ public final class MusicStyles {
     // Active ripple waves (oldest at head, capped at MAX_WAVES)
     private final ArrayDeque<Wave> waves = new ArrayDeque<>(MAX_WAVES);
 
+    // Palette state (preserved across reset())
+    private boolean hasRenderedFrame;
+    private int[] currentPalette;
+    private int[] prevPalette;
+    private boolean paletteFading;
+    private boolean paletteFadePending;
+    private long paletteFadeElapsedMs;
+    private double palettePhase;
+
+    // Per-frame rendering colour context
+    private int frameColorMode = COLOR_RAINBOW;
+    private int frameBaseColor = BLACK;
+
     /** Returns {@code true} if {@code style} matches one of the built-in style names. */
     public static boolean isKnown(String style) {
         if (style == null) {
@@ -84,6 +113,50 @@ public final class MusicStyles {
                 return true;
             default:
                 return false;
+        }
+    }
+
+    /**
+     * Sets the active album palette used in {@link #COLOR_PALETTE} mode.
+     *
+     * <p>A {@code null} or empty array clears the palette (falling back to rainbow). At most 5
+     * colours are copied and forced opaque. When the palette changes after at least one frame has
+     * been rendered, the next frame starts a 1200 ms cross-fade from the previous colour source.
+     * Palette state is preserved across {@link #reset()}.
+     */
+    public void setPalette(int[] palette) {
+        int[] normalized = null;
+        if (palette != null && palette.length > 0) {
+            int len = Math.min(MAX_PALETTE_COLORS, palette.length);
+            normalized = new int[len];
+            for (int i = 0; i < len; i++) {
+                normalized[i] = palette[i] | BLACK;
+            }
+        }
+        if (Arrays.equals(normalized, currentPalette)) {
+            return;
+        }
+        if (hasRenderedFrame) {
+            if (!paletteFadePending) {
+                prevPalette = currentPalette;
+            }
+            currentPalette = normalized;
+            if (Arrays.equals(prevPalette, currentPalette)) {
+                prevPalette = null;
+                paletteFading = false;
+                paletteFadePending = false;
+                paletteFadeElapsedMs = 0L;
+            } else {
+                paletteFading = true;
+                paletteFadePending = true;
+                paletteFadeElapsedMs = 0L;
+            }
+        } else {
+            currentPalette = normalized;
+            prevPalette = null;
+            paletteFading = false;
+            paletteFadePending = false;
+            paletteFadeElapsedMs = 0L;
         }
     }
 
@@ -108,29 +181,74 @@ public final class MusicStyles {
             int n,
             boolean rainbow,
             int color) {
+        return frame(style, s, tMs, n, rainbow ? COLOR_RAINBOW : COLOR_SINGLE, color);
+    }
+
+    /**
+     * Renders one frame of {@code n} full-scale ARGB LED colours using the selected colour mode.
+     *
+     * @param style     style name ({@link #SPECTRUM}, {@link #PULSE}, {@link #BURST},
+     *                  {@link #CHASE}, {@link #RIPPLE}); unknown or {@code null} falls back to
+     *                  {@link #SPECTRUM}
+     * @param s         latest analyser snapshot ({@code null} treated as silence)
+     * @param tMs       caller-supplied monotonic frame timestamp in milliseconds
+     * @param n         number of LEDs ({@code <= 0} returns an empty array)
+     * @param colorMode {@link #COLOR_RAINBOW}, {@link #COLOR_SINGLE}, or {@link #COLOR_PALETTE}
+     *                  (unknown values fall back to {@link #COLOR_RAINBOW})
+     * @param color     single-colour ARGB tint used in {@link #COLOR_SINGLE} mode (alpha forced to
+     *                  {@code 0xFF})
+     * @return array of length {@code Math.max(0, n)} with alpha {@code 0xFF} on every entry
+     */
+    public int[] frame(
+            String style,
+            MusicAnalyzer.Snapshot s,
+            long tMs,
+            int n,
+            int colorMode,
+            int color) {
         if (n <= 0) {
             return new int[0];
         }
+        hasRenderedFrame = true;
         MusicAnalyzer.Snapshot snap = (s != null) ? s : MusicAnalyzer.Snapshot.silence();
-        int baseColor = color | BLACK;
+        frameColorMode = (colorMode == COLOR_SINGLE || colorMode == COLOR_PALETTE)
+                ? colorMode
+                : COLOR_RAINBOW;
+        frameBaseColor = color | BLACK;
 
         // Track elapsed frame time and detect at most one new beat event per frame
+        long rawDt;
         long dt;
         boolean beat = false;
         if (!initialized) {
             initialized = true;
             lastFrameT = tMs;
             lastBeatCount = snap.beatCount;
+            rawDt = 0L;
             dt = 0L;
         } else {
-            long rawDt = tMs - lastFrameT;
-            dt = rawDt < 0L ? 0L : Math.min(MAX_DT_MS, rawDt);
+            long diff = tMs - lastFrameT;
+            rawDt = diff < 0L ? 0L : diff;
+            dt = Math.min(MAX_DT_MS, rawDt);
             lastFrameT = tMs;
             if (snap.beatCount > lastBeatCount) {
                 beat = true;
                 beatIndex++;
             }
             lastBeatCount = snap.beatCount;
+        }
+
+        // Advance palette cross-fade timer
+        if (paletteFadePending) {
+            paletteFadePending = false;
+            paletteFadeElapsedMs = 0L;
+        } else if (paletteFading) {
+            paletteFadeElapsedMs += rawDt;
+            if (paletteFadeElapsedMs >= PALETTE_FADE_MS) {
+                paletteFading = false;
+                prevPalette = null;
+                paletteFadeElapsedMs = 0L;
+            }
         }
 
         // Update envelopes and stateful animations on every frame for clean style transitions
@@ -165,6 +283,16 @@ public final class MusicStyles {
             pulseEnv = 0.0;
         }
 
+        // Advance palette phase only in COLOR_PALETTE mode
+        if (frameColorMode == COLOR_PALETTE && dt > 0L) {
+            double energy = Math.max(pulseEnv, snap.silent ? 0.0 : clamp01Safe(snap.average()));
+            palettePhase += (dt / 1000.0) * (0.02 + 0.45 * energy);
+            palettePhase -= Math.floor(palettePhase);
+            if (palettePhase < 0.0 || palettePhase >= 1.0) {
+                palettePhase = 0.0;
+            }
+        }
+
         // Expire old ripple waves
         Iterator<Wave> it = waves.iterator();
         while (it.hasNext()) {
@@ -188,26 +316,29 @@ public final class MusicStyles {
         int[] out = new int[n];
         switch (resolved) {
             case PULSE:
-                renderPulse(out, snap, rainbow, baseColor);
+                renderPulse(out, snap);
                 break;
             case BURST:
-                renderBurst(out, tMs, n, rainbow, baseColor);
+                renderBurst(out, tMs, n);
                 break;
             case CHASE:
-                renderChase(out, snap, n, rainbow, baseColor);
+                renderChase(out, snap, n);
                 break;
             case RIPPLE:
-                renderRipple(out, snap, tMs, n, rainbow, baseColor);
+                renderRipple(out, snap, tMs, n);
                 break;
             case SPECTRUM:
             default:
-                renderSpectrum(out, snap, n, rainbow, baseColor);
+                renderSpectrum(out, snap, n);
                 break;
         }
         return out;
     }
 
-    /** Clears all envelopes, active waves, chase position, and beat tracking memory. */
+    /**
+     * Clears all envelopes, active waves, chase position, and beat tracking memory.
+     * Palette state (current, previous, fade progress, and phase) is kept intact.
+     */
     public void reset() {
         initialized = false;
         lastFrameT = 0L;
@@ -223,33 +354,24 @@ public final class MusicStyles {
         waves.clear();
     }
 
-    private void renderSpectrum(
-            int[] out,
-            MusicAnalyzer.Snapshot snap,
-            int n,
-            boolean rainbow,
-            int baseColor) {
+    private void renderSpectrum(int[] out, MusicAnalyzer.Snapshot snap, int n) {
         for (int i = 0; i < n; i++) {
             int b = (i * MusicAnalyzer.BANDS) / n;
-            int c = rainbow ? hueColor((i * 360.0) / n) : baseColor;
+            int c = colorFor((i * 360.0) / n);
             double brightness = snap.silent ? 0.0 : clamp01Safe(snap.level(b));
             out[i] = Renderer.scale(c, brightness);
         }
     }
 
-    private void renderPulse(
-            int[] out,
-            MusicAnalyzer.Snapshot snap,
-            boolean rainbow,
-            int baseColor) {
+    private void renderPulse(int[] out, MusicAnalyzer.Snapshot snap) {
         double bassGlow = snap.silent ? 0.0 : 0.25 * clamp01Safe(snap.level(0));
         double brightness = Math.max(pulseEnv, bassGlow);
-        int c = rainbow ? hueColor((beatIndex * 47L) % 360L) : baseColor;
+        int c = colorFor((beatIndex * 47L) % 360L);
         int pixel = Renderer.scale(c, brightness);
         Arrays.fill(out, pixel);
     }
 
-    private void renderBurst(int[] out, long tMs, int n, boolean rainbow, int baseColor) {
+    private void renderBurst(int[] out, long tMs, int n) {
         if (!burstActive) {
             Arrays.fill(out, BLACK);
             return;
@@ -269,17 +391,12 @@ public final class MusicStyles {
             int d = Math.min(diff, n - diff);
             double shape = (d <= radius) ? 1.0 : Math.exp(-(d - radius) * 2.0);
             double brightness = shape * timeFade;
-            int c = rainbow ? hueColor((burstBeatIndex * 67L + d * 25L) % 360L) : baseColor;
+            int c = colorFor((burstBeatIndex * 67L + d * 25L) % 360L);
             out[i] = Renderer.scale(c, brightness);
         }
     }
 
-    private void renderChase(
-            int[] out,
-            MusicAnalyzer.Snapshot snap,
-            int n,
-            boolean rainbow,
-            int baseColor) {
+    private void renderChase(int[] out, MusicAnalyzer.Snapshot snap, int n) {
         double energy = Math.max(pulseEnv, snap.silent ? 0.0 : clamp01Safe(snap.average()));
         double energyScale = 0.35 * activeEnv + 0.65 * energy;
         for (int i = 0; i < n; i++) {
@@ -288,21 +405,15 @@ public final class MusicStyles {
                 distBehind = 0.0;
             }
             double brightness = Math.exp(-distBehind * 0.9) * energyScale;
-            int c = rainbow ? hueColor((i * 360.0) / n + chasePos * 20.0) : baseColor;
+            int c = colorFor((i * 360.0) / n + chasePos * 20.0);
             out[i] = Renderer.scale(c, brightness);
         }
     }
 
-    private void renderRipple(
-            int[] out,
-            MusicAnalyzer.Snapshot snap,
-            long tMs,
-            int n,
-            boolean rainbow,
-            int baseColor) {
+    private void renderRipple(int[] out, MusicAnalyzer.Snapshot snap, long tMs, int n) {
         for (int i = 0; i < n; i++) {
             int b = (i * MusicAnalyzer.BANDS) / n;
-            int specColor = rainbow ? hueColor((i * 360.0) / n) : baseColor;
+            int specColor = colorFor((i * 360.0) / n);
             double baseBright = snap.silent ? 0.0 : 0.12 * clamp01Safe(snap.level(b));
 
             double rSum = ((specColor >> 16) & 0xFF) * baseBright;
@@ -322,7 +433,7 @@ public final class MusicStyles {
                 double contrib = w.strength
                         * Math.exp(-(delta * delta) / 0.6)
                         * Math.exp(-age / 700.0);
-                int waveColor = rainbow ? hueColor((w.beatIndex * 53L) % 360L) : baseColor;
+                int waveColor = colorFor((w.beatIndex * 53L) % 360L);
                 rSum += ((waveColor >> 16) & 0xFF) * contrib;
                 gSum += ((waveColor >> 8) & 0xFF) * contrib;
                 bSum += (waveColor & 0xFF) * contrib;
@@ -333,6 +444,23 @@ public final class MusicStyles {
             int bb = clampByte(bSum);
             out[i] = BLACK | (rr << 16) | (gg << 8) | bb;
         }
+    }
+
+    private int colorFor(double hueDeg) {
+        if (frameColorMode == COLOR_SINGLE) {
+            return frameBaseColor;
+        }
+        if (frameColorMode == COLOR_PALETTE) {
+            double pos = hueDeg / 360.0 + palettePhase;
+            int cur = AlbumPalette.sample(currentPalette, pos);
+            if (paletteFading) {
+                int prev = AlbumPalette.sample(prevPalette, pos);
+                double fadeT = Math.min(1.0, paletteFadeElapsedMs / (double) PALETTE_FADE_MS);
+                return AlbumPalette.blend(prev, cur, fadeT);
+            }
+            return cur;
+        }
+        return hueColor(hueDeg);
     }
 
     /** Normalises hue into [0, 360) before calling {@link Renderer#hsv}. */

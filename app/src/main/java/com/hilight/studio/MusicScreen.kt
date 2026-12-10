@@ -140,12 +140,87 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
             }
         }
         Caption(stringResource(settings.style.captionRes))
-        if (settings.style.flashes) Caption(stringResource(R.string.music_photosensitive))
-        ToggleRow(stringResource(R.string.music_rainbow), settings.rainbow) { v ->
-            update { it.copy(rainbow = v) }
+        if (settings.mayFlash()) {
+            Caption(
+                stringResource(
+                    if (settings.shuffle) R.string.music_photosensitive_shuffle else R.string.music_photosensitive,
+                )
+            )
         }
-        if (!settings.rainbow) {
-            ColorPicker(settings.color, onColor = { c -> update { it.copy(color = c) } })
+    }
+
+    // ---------------------------------------------------------------- colours
+    PixelCard {
+        SectionTitle(stringResource(R.string.music_colors))
+        SegmentedSelector(
+            options = MusicColorSource.entries,
+            selected = settings.colorSource,
+            label = { stringResource(it.labelRes) },
+            onSelect = { c -> update { it.copy(colorSource = c) } },
+        )
+        when (settings.colorSource) {
+            MusicColorSource.RAINBOW -> Unit
+            MusicColorSource.SINGLE ->
+                ColorPicker(settings.color, onColor = { c -> update { it.copy(color = c) } })
+            MusicColorSource.ALBUM -> {
+                Caption(stringResource(R.string.music_color_album_caption))
+                val access = MusicMedia.hasAccess(context)
+                if (!access || (active && !live.mediaAccess)) {
+                    Caption(stringResource(R.string.music_album_no_access))
+                    TextButton(onClick = onOpenSetup) {
+                        ButtonLabel(stringResource(R.string.music_album_open_setup))
+                    }
+                } else if (active && live.albumColors.isNotEmpty()) {
+                    Caption(stringResource(R.string.music_album_now))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        live.albumColors.forEach { c ->
+                            Canvas(Modifier.size(28.dp)) { drawCircle(Color(c or 0xFF000000.toInt())) }
+                        }
+                    }
+                } else if (active) {
+                    Caption(stringResource(R.string.music_album_none))
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- shuffle
+    PixelCard {
+        SectionTitle(stringResource(R.string.music_shuffle))
+        ToggleRow(stringResource(R.string.music_shuffle), settings.shuffle) { v ->
+            update { it.copy(shuffle = v) }
+        }
+        Caption(stringResource(R.string.music_shuffle_caption))
+        if (settings.shuffle) {
+            Caption(stringResource(R.string.music_shuffle_bag))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MusicStyle.entries.forEach { s ->
+                    val inBag = s in settings.shuffleStyles
+                    FilterChip(
+                        selected = inBag,
+                        onClick = {
+                            // The bag is never allowed to go empty.
+                            val next = if (inBag) settings.shuffleStyles - s else settings.shuffleStyles + s
+                            if (next.isNotEmpty()) update { it.copy(shuffleStyles = next) }
+                        },
+                        label = { Text(stringResource(s.labelRes)) },
+                    )
+                }
+            }
+            PixelSlider(
+                label = stringResource(R.string.music_shuffle_dwell),
+                value = settings.shuffleDwellSec.toFloat(),
+                range = MusicLimits.SHUFFLE_DWELL_MIN_S.toFloat()..MusicLimits.SHUFFLE_DWELL_MAX_S.toFloat(),
+                onChange = { v -> update { it.copy(shuffleDwellSec = v.toInt()) } },
+                format = { "${it.toInt()} s" },
+            )
+            if (active && live.style.isNotEmpty()) {
+                Caption(
+                    stringResource(
+                        R.string.music_shuffle_now, stringResource(MusicStyle.of(live.style).labelRes),
+                    )
+                )
+            }
         }
     }
 
