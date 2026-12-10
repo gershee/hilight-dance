@@ -50,6 +50,11 @@ public final class HiLightUserService extends IHiLightService.Stub {
     }
 
     @Override
+    public void pushMusicFrame(int[] colors) {
+        engine.pushMusicFrame(colors);
+    }
+
+    @Override
     public String status() {
         String raw = engine.status();
         try {

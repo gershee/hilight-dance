@@ -491,7 +491,7 @@ class Store private constructor(private val app: Context) {
     private var alertExpiry: Runnable? = null
     private var stateRevision = SystemClock.elapsedRealtime()
     private var rootTransition = false
-    private var drivingTransport: Transport? = null
+    @Volatile private var drivingTransport: Transport? = null
     private var drivingShizukuConnectionGeneration: Long? = null
     private var handoffTarget: Transport? = null
     private var handoffSource: Transport? = null
@@ -1368,7 +1368,7 @@ class Store private constructor(private val app: Context) {
 
     /** The highest layer that should currently be showing: alert, else override, else ambient. */
     fun pushCurrent(arm: Boolean = true) =
-        send(_enabled.value, activeAlert ?: foregroundOverride?.second, arm)
+        send(_enabled.value || _musicActive.value, activeAlert ?: foregroundOverride?.second, arm)
 
     /** Fires a one-shot alert, then falls back to the override/ambient layer. */
     fun fireAlert(rule: AppRule, owner: String? = null) {
@@ -1439,7 +1439,7 @@ class Store private constructor(private val app: Context) {
         // A preview is a deliberate "show me this now", so it lights the array even with the master
         // switch off, which is what the Test buttons have always done. Notification alerts get here
         // only once fireAlert has confirmed the switch is on.
-        send(_enabled.value || preview != null, alert, arm)
+        send(_enabled.value || _musicActive.value || preview != null, alert, arm)
         alertExpiry?.let { main.removeCallbacks(it) }
         val r = Runnable {
             alertExpiry = null
@@ -1686,11 +1686,17 @@ class Store private constructor(private val app: Context) {
     }
 
     private fun send(
-        enabled: Boolean,
+        enabledRequested: Boolean,
         alert: JSONObject?,
-        arm: Boolean = true,
+        armRequested: Boolean = true,
         manualBlackClearRequestId: Long? = null,
     ) {
+        // Music Mode lights the array on its own, even with the master switch off, the same way a
+        // deliberate preview does. It may arm a renderer window only once, when it starts: every
+        // other push during a session (a slider, a guard re-check) must not extend the session.
+        val musicOn = _musicActive.value
+        val enabled = enabledRequested || musicOn
+        val arm = if (musicOn) armRequested && musicArmPending else armRequested
         if (shizuku.unresolvedIncompatibleRenderer.value) {
             val previousRequestId = pendingHandoff?.manualBlackClearRequestId
             val nextRequestId = coalescedManualCleanupRequestId(
@@ -1723,7 +1729,12 @@ class Store private constructor(private val app: Context) {
         // A transient top layer lights through the global screen-off switch. A finite manual preview
         // also bypasses face-down-only so a person can test while looking at the screen; notification
         // alerts, privacy output and every non-orientation guard remain fully gated.
-        val blocked = guards.outputSuppression(
+        val blocked = if (musicOn && activeAlert == null) {
+            // Music is a deliberate, foreground choice: the screen-off-only and face-down-only
+            // switches (which describe the idle glow) do not apply, but quiet hours, Battery Saver
+            // and the low-battery guard still hold it dark.
+            guards.copy(screenOffOnly = false, faceDownOnly = false).suppression()
+        } else guards.outputSuppression(
             hasTransientAlert = activeAlert != null,
             activeAlertSource = activeAlertSource,
         )
@@ -1866,15 +1877,22 @@ class Store private constructor(private val app: Context) {
             return
         }
         val revision = ++stateRevision
+        val musicSettings = _music.value
         val json = Bridge.stateJson(
             rendererEnabled,
-            _priority.value, _ambient.value, alert, _ambientTimeoutMs.value, arm, dimFactor(),
+            _priority.value, _ambient.value, alert,
+            if (musicOn) musicSettings.sessionMs().toInt() else _ambientTimeoutMs.value,
+            arm, dimFactor(),
             privacyRules = _privacyRules.value,
             privacyObserverEnabled = privacyAllowed,
             privacyOutputEnabled = privacyAllowed,
             stateRevision = revision,
             manualBlackClearRequestId = effectiveManualRequestId,
+            ambientOverride = if (musicOn) musicSettings.rendererJson() else null,
+            selfPackage = app.packageName,
         )
+        if (musicOn && arm) musicArmPending = false
+        _musicBlocked.value = if (musicOn) blocked else null
         pushUsingStatus(active, activeStatus, json)
         if ((active.transport == Transport.ADB || active.transport == Transport.ROOT) &&
             isSafeBridgeVisibleTarget(active.transport, activeStatus)

@@ -20,4 +20,11 @@ interface IHiLightService {
      * if one remains, takeover fails closed instead of trusting or terminating the other identity.
      */
     boolean stopAdbRenderers(int expectedPid, String expectedRendererInstanceId) = 4;
+
+    /**
+     * Music Mode: one ready-made frame of ARGB colours, at most 30 a second. One-way so the app's
+     * audio thread never waits on the renderer; latest wins. Shown only while the state document's
+     * ambient config is in "music" mode, and always through the renderer's safety guard.
+     */
+    oneway void pushMusicFrame(in int[] colors) = 5;
 }

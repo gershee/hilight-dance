@@ -58,6 +58,7 @@ public final class AdbHelper {
     private long stamp = -1, size = -1, lastStatusWarn;
     private boolean engineStopped;
     private boolean rendererTargetEstablished;
+    private volatile MusicFrameServer musicServer;
 
     public static void main(String[] args) {
         try {
@@ -262,6 +263,7 @@ public final class AdbHelper {
         try {
             engine.start();
             Log.i("watching bridge as " + owner);
+            startMusicStream();
             long lastStatus = 0;
             while (true) {
                 // Wall-clock corrections must not suspend heartbeats until the old time catches up.
@@ -290,10 +292,34 @@ public final class AdbHelper {
             if (engineStopped) return;
             engineStopped = true;
         }
+        MusicFrameServer music = musicServer;
+        if (music != null) {
+            try {
+                music.stop();
+            } catch (Throwable t) {
+                Log.w("music stream shutdown failed: " + t);
+            }
+        }
         try {
             engine.stop();
         } catch (Throwable t) {
             Log.w("renderer shutdown cleanup failed: " + t);
+        }
+    }
+
+    /**
+     * Opens the token-authenticated loopback stream for Music Mode. Optional: if it cannot bind,
+     * every other feature keeps working and the app reports that music needs Shizuku instead.
+     */
+    private void startMusicStream() {
+        try {
+            MusicFrameServer server = new MusicFrameServer(
+                    engine::pushMusicFrame, MusicFrameServer.newToken());
+            server.start();
+            musicServer = server;
+        } catch (Throwable t) {
+            Log.w("music stream unavailable: " + t);
+            musicServer = null;
         }
     }
 
@@ -375,6 +401,15 @@ public final class AdbHelper {
             status.put("owner", owner);
             status.put("rendererInstanceId", instanceId);
             status.put("heartbeatElapsedRealtimeMs", now);
+            MusicFrameServer music = musicServer;
+            if (music != null && music.port() > 0) {
+                // The status file sits in the app's private external directory, which other apps
+                // cannot read on Android 11+; the token keeps any other local process out.
+                status.put("musicPort", music.port());
+                status.put("musicToken", music.token());
+                status.put("musicStreamFrames", music.framesAccepted());
+                status.put("musicStreamRejected", music.rejectedClients());
+            }
             byte[] data = status.toString().getBytes(StandardCharsets.UTF_8);
             try (FileOutputStream f = new FileOutputStream(statusFile, false)) {
                 f.write(data);

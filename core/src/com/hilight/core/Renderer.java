@@ -52,6 +52,11 @@ public final class Renderer {
             case "off":
                 break;
 
+            case "music":
+                // Music frames are streamed by the app (Engine.pushMusicFrame); a config that
+                // reaches here on its own has nothing to show.
+                break;
+
             case "solid":
                 for (int i = 0; i < n; i++) out[i] = palette[i % palette.length];
                 break;

@@ -60,6 +60,10 @@ object Bridge {
         stateRevision: Long = 0,
         /** Opaque one-shot id; absent from every ordinary renderer document. */
         manualBlackClearRequestId: Long? = null,
+        /** Replaces the ambient look while Music Mode is on ({"mode":"music", ...}). */
+        ambientOverride: JSONObject? = null,
+        /** This app's package, so the renderer can ignore our own microphone use in privacy rules. */
+        selfPackage: String? = null,
     ): String =
         JSONObject().apply {
             put("v", 2)
@@ -69,7 +73,8 @@ object Bridge {
             put("ambientTimeoutMs", ambientTimeoutMs)
             put("arm", arm)
             put("dim", dim.toDouble())
-            put("ambient", ambient.toJson())
+            put("ambient", ambientOverride ?: ambient.toJson())
+            if (selfPackage != null) put("selfPackage", selfPackage)
             put("privacyObserverEnabled", privacyObserverEnabled)
             put("privacyOutputEnabled", privacyOutputEnabled)
             put("privacyRules", JSONArray().also { out ->
@@ -147,6 +152,27 @@ object Bridge {
             .onFailure { Log.w(TAG, "unreadable status", it) }
             .getOrNull()
         return statusCache.read(raw, System.currentTimeMillis(), SystemClock.elapsedRealtime())
+    }
+
+    /** Loopback music-stream endpoint a file-bridge helper published, or null if none. */
+    data class MusicEndpoint(val port: Int, val token: String, val rendererInstanceId: String)
+
+    /**
+     * Reads the helper's music stream port and token straight from its status file. The caller
+     * still checks [readStatus] liveness; this only answers "where would I connect".
+     */
+    fun readMusicEndpoint(ctx: Context): MusicEndpoint? {
+        val raw = runCatching { statusFile(ctx).takeIf(File::exists)?.readText() }.getOrNull()
+            ?: return null
+        return parseMusicEndpoint(raw)
+    }
+
+    internal fun parseMusicEndpoint(raw: String): MusicEndpoint? {
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val port = o.optInt("musicPort", -1)
+        val token = o.optString("musicToken", "")
+        if (port !in 1..65535 || token.length < 16) return null
+        return MusicEndpoint(port, token, o.optString("rendererInstanceId", ""))
     }
 
     /** Used after an exact process-exit proof so a cached heartbeat cannot impersonate a successor. */

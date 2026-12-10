@@ -1,0 +1,234 @@
+package com.hilight.core;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+public final class MusicAnalyzerTest {
+
+    private static final int SAMPLE_RATE = 44100;
+    private static final int CHUNK_SIZE = 512;
+
+    @Test
+    public void bandEdgesAreLogSpacedAndStrictlyIncreasing() {
+        double[] edges = MusicAnalyzer.bandEdges(
+                MusicAnalyzer.BANDS, MusicAnalyzer.MIN_HZ, MusicAnalyzer.MAX_HZ);
+
+        assertEquals(MusicAnalyzer.BANDS + 1, edges.length);
+        assertEquals(40.0, edges[0], 1e-9);
+        assertEquals(12000.0, edges[MusicAnalyzer.BANDS], 1e-9);
+
+        double expectedRatio = Math.pow(12000.0 / 40.0, 1.0 / MusicAnalyzer.BANDS);
+        for (int i = 1; i < edges.length; i++) {
+            assertTrue("edges must strictly increase at " + i, edges[i] > edges[i - 1]);
+            double ratio = edges[i] / edges[i - 1];
+            assertEquals("log-spaced ratio at " + i, expectedRatio, ratio, 1e-6);
+        }
+    }
+
+    @Test
+    public void pureSinesActivateExpectedBands() {
+        assertSineActivatesBand(60.0, 0);
+        assertSineActivatesBand(1000.0, bandContaining(1000.0));
+        assertSineActivatesBand(5000.0, bandContaining(5000.0));
+    }
+
+    @Test
+    public void silenceAfterToneDecaysLevelsAndTriggersSilenceGate() {
+        MusicAnalyzer analyzer = new MusicAnalyzer(SAMPLE_RATE);
+        pushInChunks(analyzer, sinePcm(1000.0, 0.5, 1.0));
+        assertFalse(analyzer.snapshot().silent);
+
+        short[] zeros = new short[SAMPLE_RATE];
+        pushInChunks(analyzer, zeros);
+
+        MusicAnalyzer.Snapshot snap = analyzer.snapshot();
+        assertTrue("expected silent=true after 1 s of zeros", snap.silent);
+        assertTrue("expected silentForMs > 500, got " + snap.silentForMs, snap.silentForMs > 500L);
+        for (int b = 0; b < MusicAnalyzer.BANDS; b++) {
+            assertTrue("band " + b + " should decay below 0.05, got " + snap.level(b),
+                    snap.level(b) < 0.05);
+        }
+    }
+
+    @Test
+    public void autoGainLiftsQuietToneAndRecoversAfterLoudTone() {
+        int band1k = bandContaining(1000.0);
+
+        // Quiet tone alone for 6 s -> AGC lifts it above 0.5
+        MusicAnalyzer quietAnalyzer = new MusicAnalyzer(SAMPLE_RATE);
+        pushInChunks(quietAnalyzer, sinePcm(1000.0, 0.05, 6.0));
+        double quietLevel = quietAnalyzer.snapshot().level(band1k);
+        assertTrue("expected AGC to lift quiet tone > 0.5, got " + quietLevel, quietLevel > 0.5);
+
+        // Loud tone (2 s) followed by quiet tone (6 s) -> recovers within 6 s
+        MusicAnalyzer transitionAnalyzer = new MusicAnalyzer(SAMPLE_RATE);
+        pushInChunks(transitionAnalyzer, sinePcm(1000.0, 0.8, 2.0));
+        pushInChunks(transitionAnalyzer, sinePcm(1000.0, 0.05, 6.0));
+        double recoveredLevel = transitionAnalyzer.snapshot().level(band1k);
+        assertTrue("expected AGC recovery > 0.5 within 6 s, got " + recoveredLevel,
+                recoveredLevel > 0.5);
+    }
+
+    @Test
+    public void kickTrackDetectsBeatsAndEstimatesTempo() {
+        MusicAnalyzer analyzer = new MusicAnalyzer(SAMPLE_RATE);
+        int totalSamples = SAMPLE_RATE * 8;
+        short[] pcm = new short[totalSamples];
+        for (int i = 0; i < totalSamples; i++) {
+            double t = (double) i / SAMPLE_RATE;
+            double tInBeat = t % 0.5;
+            double kick = 0.8 * Math.exp(-tInBeat / 0.060) * Math.sin(2.0 * Math.PI * 60.0 * t);
+            double hum = 0.02 * Math.sin(2.0 * Math.PI * 3000.0 * t);
+            pcm[i] = toPcm16(kick + hum);
+        }
+
+        pushInChunks(analyzer, pcm);
+        MusicAnalyzer.Snapshot snap = analyzer.snapshot();
+
+        assertTrue("expected beatCount in 14..17, got " + snap.beatCount,
+                snap.beatCount >= 14L && snap.beatCount <= 17L);
+        assertTrue("expected bpm in 110..130, got " + snap.bpm,
+                snap.bpm >= 110.0 && snap.bpm <= 130.0);
+        assertTrue("expected lastBeatMs >= 0", snap.lastBeatMs >= 0L);
+        assertTrue("expected positive beatStrength", snap.beatStrength > 0.0);
+    }
+
+    @Test
+    public void steadySineProducesAtMostOneInitialOnset() {
+        MusicAnalyzer analyzer = new MusicAnalyzer(SAMPLE_RATE);
+        pushInChunks(analyzer, sinePcm(60.0, 0.5, 4.0));
+
+        MusicAnalyzer.Snapshot snap = analyzer.snapshot();
+        assertTrue("expected steady 60 Hz sine beatCount <= 1, got " + snap.beatCount,
+                snap.beatCount <= 1L);
+    }
+
+    @Test
+    public void visualizerFftPathActivatesMatchingBand() {
+        MusicAnalyzer analyzer = new MusicAnalyzer(SAMPLE_RATE);
+        int n = 1024;
+        int samplingRateMilliHz = 44_100_000;
+        double binHz = (samplingRateMilliHz / 1000.0) / n;
+        int bin1k = (int) Math.round(1000.0 / binHz);
+
+        byte[] fft = new byte[n];
+        fft[2 * bin1k] = 100;
+        fft[2 * bin1k + 1] = 0;
+
+        for (int i = 0; i < 30; i++) {
+            analyzer.pushVisualizerFft(fft, samplingRateMilliHz);
+        }
+
+        MusicAnalyzer.Snapshot snap = analyzer.snapshot();
+        int expectedBand = bandContaining(1000.0);
+        assertFalse(snap.silent);
+        assertEquals(expectedBand, argMax(snap));
+        assertTrue("expected 1 kHz band > 0.5, got " + snap.level(expectedBand),
+                snap.level(expectedBand) > 0.5);
+        assertEquals(600L, snap.timeMs);
+    }
+
+    @Test
+    public void higherSensitivityNeverProducesLowerLevel() {
+        short[] tone = sinePcm(1000.0, 0.4, 2.0);
+        int band1k = bandContaining(1000.0);
+
+        MusicAnalyzer low = new MusicAnalyzer(SAMPLE_RATE);
+        low.setSensitivity(0.0);
+        pushInChunks(low, tone);
+
+        MusicAnalyzer mid = new MusicAnalyzer(SAMPLE_RATE);
+        mid.setSensitivity(0.5);
+        pushInChunks(mid, tone);
+
+        MusicAnalyzer high = new MusicAnalyzer(SAMPLE_RATE);
+        high.setSensitivity(1.0);
+        pushInChunks(high, tone);
+
+        double lvLow = low.snapshot().level(band1k);
+        double lvMid = mid.snapshot().level(band1k);
+        double lvHigh = high.snapshot().level(band1k);
+
+        assertTrue("expected mid >= low (" + lvMid + " vs " + lvLow + ")", lvMid >= lvLow);
+        assertTrue("expected high >= mid (" + lvHigh + " vs " + lvMid + ")", lvHigh >= lvMid);
+        assertTrue("expected high > low (" + lvHigh + " vs " + lvLow + ")", lvHigh > lvLow);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void rejectsNonPositiveSampleRate() {
+        new MusicAnalyzer(0);
+    }
+
+    @Test
+    public void resetClearsAnalysisState() {
+        MusicAnalyzer analyzer = new MusicAnalyzer(SAMPLE_RATE);
+        pushInChunks(analyzer, sinePcm(1000.0, 0.5, 1.0));
+        assertFalse(analyzer.snapshot().silent);
+
+        analyzer.reset();
+        MusicAnalyzer.Snapshot after = analyzer.snapshot();
+        assertTrue(after.silent);
+        assertEquals(0L, after.beatCount);
+        assertEquals(-1L, after.lastBeatMs);
+        assertEquals(0L, after.timeMs);
+        assertEquals(120.0, after.bpm, 1e-9);
+        assertEquals(0.0, after.average(), 1e-9);
+    }
+
+    private static void assertSineActivatesBand(double freqHz, int expectedBand) {
+        MusicAnalyzer analyzer = new MusicAnalyzer(SAMPLE_RATE);
+        pushInChunks(analyzer, sinePcm(freqHz, 0.5, 2.0));
+        MusicAnalyzer.Snapshot snap = analyzer.snapshot();
+
+        assertFalse("tone at " + freqHz + " Hz should not be silent", snap.silent);
+        assertEquals("max band for " + freqHz + " Hz", expectedBand, argMax(snap));
+        assertTrue("expected level > 0.5 at " + freqHz + " Hz, got " + snap.level(expectedBand),
+                snap.level(expectedBand) > 0.5);
+    }
+
+    private static int bandContaining(double freqHz) {
+        double[] edges = MusicAnalyzer.bandEdges(
+                MusicAnalyzer.BANDS, MusicAnalyzer.MIN_HZ, MusicAnalyzer.MAX_HZ);
+        for (int b = 0; b < MusicAnalyzer.BANDS; b++) {
+            if (freqHz >= edges[b] && freqHz < edges[b + 1]) {
+                return b;
+            }
+        }
+        throw new AssertionError("Frequency outside band range: " + freqHz);
+    }
+
+    private static int argMax(MusicAnalyzer.Snapshot snap) {
+        int best = 0;
+        for (int b = 1; b < MusicAnalyzer.BANDS; b++) {
+            if (snap.level(b) > snap.level(best)) {
+                best = b;
+            }
+        }
+        return best;
+    }
+
+    private static short[] sinePcm(double freqHz, double amplitude, double seconds) {
+        int count = (int) Math.round(SAMPLE_RATE * seconds);
+        short[] pcm = new short[count];
+        double step = 2.0 * Math.PI * freqHz / SAMPLE_RATE;
+        for (int i = 0; i < count; i++) {
+            pcm[i] = toPcm16(amplitude * Math.sin(step * i));
+        }
+        return pcm;
+    }
+
+    private static short toPcm16(double sample) {
+        double clamped = Math.max(-1.0, Math.min(1.0, sample));
+        return (short) Math.round(clamped * 32767.0);
+    }
+
+    private static void pushInChunks(MusicAnalyzer analyzer, short[] pcm) {
+        for (int off = 0; off < pcm.length; off += CHUNK_SIZE) {
+            int len = Math.min(CHUNK_SIZE, pcm.length - off);
+            analyzer.pushPcm16(pcm, off, len, 1);
+        }
+    }
+}

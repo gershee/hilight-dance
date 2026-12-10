@@ -5,9 +5,11 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The render loop, shared by all privileged hosts.
@@ -53,6 +55,23 @@ public final class Engine {
     public static final long TAPER_AFTER_MS = SafetyGuard.TAPER_AFTER_MS;
     public static final long TAPER_RAMP_MS = SafetyGuard.TAPER_RAMP_MS;
     public static final double TAPER_FLOOR = SafetyGuard.TAPER_FLOOR;
+    /**
+     * Music mode: the app streams ready-made frames (see {@link #pushMusicFrame(int[])}) and the
+     * ambient config is {"mode":"music", "brightness": cap, "longSession": bool}.
+     *
+     * Without the long-session opt-in, music lives under the ordinary ambient ceiling and duty
+     * guard. With it, the window may run to {@link #MAX_MUSIC_SESSION_MS} and a separate guard
+     * allows {@link #MUSIC_LONG_MAX_DUTY} of each duty window; the sustained-light taper still
+     * applies. The app enforces its own (shorter, user-chosen) session cap on top of this.
+     */
+    public static final long MAX_MUSIC_SESSION_MS = 60 * 60_000;
+    static final double MUSIC_LONG_MAX_DUTY = 0.9;
+    /** A music stream that has gone this long without a frame is treated as dead: dark + release. */
+    public static final long MUSIC_STALE_MS = 750;
+    /** Hard brightness floor/ceiling for the music cap carried in the ambient config. */
+    static final double MUSIC_MIN_BRIGHTNESS = 0.05;
+    static final double MUSIC_DEFAULT_BRIGHTNESS = 0.8;
+    static final int MAX_MUSIC_LEDS = 64;
     static final int USER_PRIORITY_MIN = -10;
     static final int USER_PRIORITY_MAX = 10;
     private static final long LIFECYCLE_CLEAR_TIMEOUT_MS = 4_000;
@@ -106,6 +125,20 @@ public final class Engine {
     private double dim = 1.0;
     private long ambientTimeoutMs = DEFAULT_AMBIENT_TIMEOUT_MS;
 
+    /** Guard used instead of {@link #safety} while an opted-in long music session is showing. */
+    private final SafetyGuard musicSafety;
+    private boolean musicLongSession;
+    /**
+     * Latest streamed music frame. Kept under its own lock so a binder/socket thread delivering 30
+     * frames a second never waits behind a tick that is busy in LightsBackend I/O.
+     */
+    private final Object musicLock = new Object();
+    private int[] musicFrame;
+    private long musicFrameAt = Long.MIN_VALUE;
+    private long musicFramesReceived;
+    /** The controlling app's own package; its microphone use must not trip privacy rules. */
+    private volatile String privacyIgnoredPackage = "";
+
     public Engine() {
         this(
                 new LightsBackend(),
@@ -133,9 +166,13 @@ public final class Engine {
         this.lights = lights;
         this.elapsedRealtimeClock = elapsedRealtimeClock;
         this.safety = safety;
+        this.musicSafety = new SafetyGuard(
+                DUTY_WINDOW_MS, MUSIC_LONG_MAX_DUTY, TAPER_AFTER_MS, TAPER_RAMP_MS, TAPER_FLOOR);
         privacyWatcher = new AppOpsWatcher(active -> {
             synchronized (lock) {
-                privacyScheduler.updateActive(active, elapsedRealtimeClock.nowMs());
+                privacyScheduler.updateActive(
+                        withoutPackage(active, privacyIgnoredPackage),
+                        elapsedRealtimeClock.nowMs());
             }
         });
     }
@@ -236,6 +273,8 @@ public final class Engine {
                     state.optBoolean("privacyOutputEnabled", false);
             boolean enabled = o.optBoolean("enabled", false) ||
                     o.optBoolean("privacyOutputEnabled", false);
+            boolean leavingMusic = isMusic(state.optJSONObject("ambient"))
+                    && !isMusic(o.optJSONObject("ambient"));
             state = o;
             // A visible-to-dark transition starts one bounded cleanup cycle. Rewritten copies of the
             // same disabled document carry a new receipt revision, but must not mint fresh hardware
@@ -254,10 +293,20 @@ public final class Engine {
             ambientTimeoutMs = Math.max(
                     1_000,
                     Math.min(
-                            MAX_AMBIENT_TIMEOUT_MS,
+                            maxAmbientTimeoutMs(o),
                             o.optLong("ambientTimeoutMs", DEFAULT_AMBIENT_TIMEOUT_MS)
                     )
             );
+            musicLongSession = isLongMusicSession(o);
+            String selfPackage = o.optString("selfPackage", "");
+            privacyIgnoredPackage = selfPackage == null ? "" : selfPackage;
+            if (!isMusic(o.optJSONObject("ambient"))) {
+                // A later music session must never be able to show a frame from an older one.
+                synchronized (musicLock) {
+                    musicFrame = null;
+                    musicFrameAt = Long.MIN_VALUE;
+                }
+            }
             dim = Math.max(0.02, Math.min(1.0, o.optDouble("dim", 1.0)));
             // Only a deliberate user action ("arm") may start a fresh window. Automatic pushes — an
             // alert firing, a foreground override, the app being backgrounded — must not, or the array
@@ -268,6 +317,11 @@ public final class Engine {
             // {"enabled":false}, and defaulting to true let that open a window nobody asked for.
             if (o.optBoolean("arm", false)) {
                 gate.armAmbient(elapsedRealtime, ambientTimeoutMs);
+            } else if (leavingMusic) {
+                // Stopping music closes the window it opened. Otherwise the ordinary look would
+                // inherit up to an hour of music window that the user never armed for it; the
+                // zero-length window also routes the array through the full BLANK cleanup.
+                gate.armAmbient(elapsedRealtime, 0);
             }
             JSONObject a = o.optJSONObject("alert");
             if (a == null) {
@@ -344,8 +398,14 @@ public final class Engine {
                 o.put("dim", dim);
                 o.put("ambientRemainingMs", gate.ambientRemainingMs(elapsedRealtimeClock.nowMs()));
                 o.put("ambientHeld", gate.isAmbientHeld());
-                o.put("resting", safety.isResting());
-                o.put("dutyPct", safety.dutyPercent());
+                o.put("resting", activeGuard().isResting());
+                o.put("dutyPct", activeGuard().dutyPercent());
+                o.put("musicLongSession", musicLongSession);
+                synchronized (musicLock) {
+                    o.put("musicFramesReceived", musicFramesReceived);
+                    o.put("musicFrameAgeMs", musicFrameAt == Long.MIN_VALUE
+                            ? -1 : Math.max(0, elapsedRealtimeClock.nowMs() - musicFrameAt));
+                }
                 o.put("receivedStateRevision", appliedStateRevision);
                 // Kept for older app builds. Historically this meant the state parser had accepted
                 // the document; it was never proof that the render thread had released the LEDs.
@@ -495,17 +555,24 @@ public final class Engine {
                     );
                     return;
             }
-            int[] frame = renderer.frame(cfg, t, Math.max(1, lights.ledCount()));
-            int[] output = protect(frame, elapsedRealtime);
+            boolean music = isMusic(cfg);
+            int[] frame = music
+                    ? musicFrameFor(cfg, elapsedRealtime, Math.max(1, lights.ledCount()))
+                    : renderer.frame(cfg, t, Math.max(1, lights.ledCount()));
+            int[] output = protect(frame, elapsedRealtime, music);
 
             // A threshold-dark trough inside an active animation is not the end of that effect. It
             // must close the normal render session so Android can use the LEDs, but must not spend
             // the three borrowed post-release passes or acknowledge the state as released. Terminal
             // darkness (explicit off, safety rest, gate expiry and disabled state) keeps the full
-            // recovery path.
+            // recovery path. A music trough counts as transient only while the stream is alive; a
+            // dead stream takes the full cleanup so a crashed app cannot leave a lit LED.
             if (!FrameVisibility.isVisible(output)) {
-                if (isTransientAnimationDark(cfg)
-                        && !safety.isResting()
+                boolean transientDark = music
+                        ? isMusicStreamFresh(elapsedRealtime)
+                        : isTransientAnimationDark(cfg);
+                if (transientDark
+                        && !activeGuard().isResting()
                         && lastVisibleAttemptGeneration == stateGeneration
                         && cfg == lastVisibleConfig) {
                     transientDarkAndRelease(elapsedRealtime);
@@ -535,8 +602,83 @@ public final class Engine {
      * Applies the hardware protections to a frame: rests the array when it has been lit for too much
      * of the current window, and tapers brightness under sustained light.
      */
-    private int[] protect(int[] frame, long elapsedRealtime) {
+    private int[] protect(int[] frame, long elapsedRealtime, boolean music) {
+        if (music && musicLongSession) {
+            int[] out = musicSafety.apply(frame, elapsedRealtime, dim);
+            // Accounting only: the ordinary guard still sees the light, so a long music session is
+            // not followed by a full fresh ambient budget.
+            safety.apply(out, elapsedRealtime, dim);
+            return out;
+        }
         return safety.apply(frame, elapsedRealtime, dim);
+    }
+
+    /** The guard whose verdict decides the current output. */
+    private SafetyGuard activeGuard() {
+        return musicLongSession && isMusic(state.optJSONObject("ambient")) ? musicSafety : safety;
+    }
+
+    /**
+     * Accepts one streamed music frame. Safe from any thread; latest wins. Frames are only shown
+     * while the ambient config is in music mode and its window is open, and always pass through the
+     * same safety guard, dim and brightness cap as every other look.
+     */
+    public void pushMusicFrame(int[] colors) {
+        if (colors == null || colors.length == 0 || colors.length > MAX_MUSIC_LEDS) return;
+        int[] copy = new int[colors.length];
+        for (int i = 0; i < colors.length; i++) copy[i] = colors[i] | 0xFF000000;
+        long now = elapsedRealtimeClock.nowMs();
+        synchronized (musicLock) {
+            musicFrame = copy;
+            musicFrameAt = now;
+            musicFramesReceived++;
+        }
+    }
+
+    private boolean isMusicStreamFresh(long elapsedRealtime) {
+        synchronized (musicLock) {
+            return musicFrame != null
+                    && musicFrameAt != Long.MIN_VALUE
+                    && elapsedRealtime >= musicFrameAt
+                    && elapsedRealtime - musicFrameAt <= MUSIC_STALE_MS;
+        }
+    }
+
+    private int[] musicFrameFor(JSONObject cfg, long elapsedRealtime, int n) {
+        int[] out = new int[n];
+        java.util.Arrays.fill(out, 0xFF000000);
+        int[] src;
+        synchronized (musicLock) {
+            src = musicFrame;
+        }
+        if (src == null || !isMusicStreamFresh(elapsedRealtime)) return out;
+        double cap = Math.max(MUSIC_MIN_BRIGHTNESS, Math.min(1.0,
+                cfg.optDouble("brightness", MUSIC_DEFAULT_BRIGHTNESS)));
+        for (int i = 0; i < n; i++) out[i] = Renderer.scale(src[i % src.length], cap);
+        return out;
+    }
+
+    static boolean isMusic(JSONObject cfg) {
+        return cfg != null && "music".equals(cfg.optString("mode", ""));
+    }
+
+    static boolean isLongMusicSession(JSONObject state) {
+        JSONObject ambient = state.optJSONObject("ambient");
+        return isMusic(ambient) && ambient.optBoolean("longSession", false);
+    }
+
+    static long maxAmbientTimeoutMs(JSONObject state) {
+        return isLongMusicSession(state) ? MAX_MUSIC_SESSION_MS : MAX_AMBIENT_TIMEOUT_MS;
+    }
+
+    /** Drops one package's activity, so the controlling app's own audio capture is invisible. */
+    static Set<PrivacyScheduler.Use> withoutPackage(Set<PrivacyScheduler.Use> uses, String pkg) {
+        if (uses == null || pkg == null || pkg.isEmpty()) return uses;
+        Set<PrivacyScheduler.Use> out = new HashSet<>();
+        for (PrivacyScheduler.Use use : uses) {
+            if (!pkg.equals(use.packageName)) out.add(use);
+        }
+        return out;
     }
 
     /**
@@ -549,6 +691,7 @@ public final class Engine {
      */
     private void noteDark(long elapsedRealtime) {
         safety.apply(BLANK, elapsedRealtime, dim);
+        musicSafety.apply(BLANK, elapsedRealtime, dim);
     }
 
     /** Hands the array back to Android, if we are holding it. */

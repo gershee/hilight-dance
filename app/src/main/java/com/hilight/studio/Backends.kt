@@ -331,7 +331,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
     private val main = Handler(Looper.getMainLooper())
     private val reconnect = ShizukuReconnectQueue { main.post(it) }
 
-    private var service: IHiLightService? = null
+    @Volatile private var service: IHiLightService? = null
     /** Raw text from a failure. Comes from the framework, so it is not translated. */
     private var lastError: String? = null
 
@@ -1494,6 +1494,15 @@ class ShizukuBackend(private val ctx: Context) : Backend {
 
     /** Untranslated text straight from the failure, when there is any. */
     fun errorText(): String? = lastError
+
+    /**
+     * Music Mode frame over the one-way binder call. Safe from the music thread; never blocks.
+     * Returns false when no compatible service is bound or the call failed.
+     */
+    fun pushMusicFrame(colors: IntArray): Boolean {
+        val s = service ?: return false
+        return runCatching { s.pushMusicFrame(colors) }.isSuccess
+    }
 
     override fun push(json: String) {
         pending = json
