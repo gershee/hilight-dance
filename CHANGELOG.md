@@ -2,6 +2,12 @@
 
 All notable changes to HiLight Studio are documented here.
 
+## 1.0.19-dance.6 — 2026-12-12
+
+- Music Mode: added a **Stop after silence** toggle (default on; existing preferences without the key keep it on). Turning it off hides the silence timeout slider and keeps Music Mode running through quiet songs and pauses while the ring settles to black.
+- Music Mode: placed **Stop after silence** right under **Always on (no time limit)** and defaulted it to off the first time Always-on is enabled (unless explicitly set by the user). All other stop safeguards (manual stop, tile, no renderer, thermal guard, failed input) stay active.
+- Music Mode: dropped the service loop to a 5 fps (200 ms) idle rate once silent and faded to black, returning immediately to 30 fps when audio returns.
+
 ## 1.0.19-rc.1 — 2026-11-11
 
 - Fixed a likely cause of root startup timing out (`phase cleanup, failure timeout`) after a reboot or with a leftover renderer: the cleanup scan no longer starts a `readlink` process per kernel thread. An old renderer now gets TERM, then KILL after about five seconds if the exact same process is still running; the overall limit is 15 seconds. Copy LED diagnostics adds `renderer_stuck` and `other_renderer_running`. After a reboot, root no longer tries to stop the previous boot's renderer; the app forgets it, because that stop call is what timed out under KernelSU. False "renderer stuck" reports are also fewer. A previous renderer that already exited, or whose process ID now belongs to a kernel thread, no longer makes every root retry fail. This has been unit tested only and needs confirmation on a rooted Pixel 11 Pro with KernelSU.

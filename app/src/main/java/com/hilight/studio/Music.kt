@@ -113,6 +113,8 @@ object MusicLimits {
     const val SHUFFLE_DWELL_MAX_S = 60
     /** Highest frame rate the array accepts (33 ms minimum update period). */
     const val FRAME_MS = 33L
+    /** Low idle loop period (~5 fps) while silent and dark, well under Engine.MUSIC_STALE_MS (750 ms). */
+    const val SILENT_IDLE_FRAME_MS = 200L
     /** Session length without the long-session opt-in: the renderer's ordinary ambient ceiling. */
     const val SHORT_SESSION_MS = 5 * 60_000L
     const val LONG_SESSION_DEFAULT_MIN = 60
@@ -147,7 +149,11 @@ data class MusicSettings(
     /** Explicit opt-in to unlimited duration with lower brightness cap and thermal guard. */
     val alwaysOn: Boolean = false,
     val alwaysOnBrightness: Float = MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX,
-    /** Stop on its own after this much continuous silence. */
+    /** Stop on its own after continuous silence. */
+    val silenceStop: Boolean = true,
+    /** Whether the user has explicitly toggled [silenceStop] themselves. */
+    val silenceStopUserSet: Boolean = false,
+    /** Stop on its own after this much continuous silence when [silenceStop] is on. */
     val silenceStopSec: Int = MusicLimits.SILENCE_DEFAULT_S,
     /** Phone audio: prefer playback capture (screen-capture consent) over the Visualizer. */
     val preferPlaybackCapture: Boolean = false,
@@ -181,8 +187,29 @@ data class MusicSettings(
         else -> MusicLimits.SHORT_SESSION_MS
     }
 
-    fun silenceStopMs(): Long =
+    /** Continuous silence before auto-stopping, or [Long.MAX_VALUE] when silence auto-stop is off. */
+    fun silenceStopMs(): Long = if (!silenceStop) {
+        Long.MAX_VALUE
+    } else {
         silenceStopSec.coerceIn(MusicLimits.SILENCE_MIN_S, MusicLimits.SILENCE_MAX_S) * 1000L
+    }
+
+    /** Records an explicit user choice on the "Stop after silence" toggle. */
+    fun withSilenceStop(enabled: Boolean): MusicSettings = copy(
+        silenceStop = enabled,
+        silenceStopUserSet = true,
+    )
+
+    /**
+     * Enables Always-on with its 40% brightness ceiling and defaults "Stop after silence" to off
+     * unless the user has already set it explicitly.
+     */
+    fun enableAlwaysOn(): MusicSettings = copy(
+        alwaysOn = true,
+        alwaysOnBrightness = minOf(alwaysOnBrightness, maxBrightness)
+            .coerceIn(MusicLimits.BRIGHTNESS_MIN, MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX),
+        silenceStop = if (silenceStopUserSet) silenceStop else false,
+    )
 
     fun clampedBrightness(): Float = maxBrightness.coerceIn(MusicLimits.BRIGHTNESS_MIN, 1f)
 
@@ -217,6 +244,8 @@ data class MusicSettings(
         put("longSessionMinutes", longSessionMinutes)
         put("alwaysOn", alwaysOn)
         put("alwaysOnBrightness", alwaysOnBrightness.toDouble())
+        put("silenceStop", silenceStop)
+        put("silenceStopUserSet", silenceStopUserSet)
         put("silenceStopSec", silenceStopSec)
         put("preferPlaybackCapture", preferPlaybackCapture)
         put("shuffle", shuffle)
@@ -253,6 +282,8 @@ data class MusicSettings(
                 alwaysOnBrightness = o.optDouble("alwaysOnBrightness", d.alwaysOnBrightness.toDouble())
                     .toFloat().let { if (it.isNaN()) d.alwaysOnBrightness else it }
                     .coerceIn(MusicLimits.BRIGHTNESS_MIN, MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX),
+                silenceStop = o.optBoolean("silenceStop", d.silenceStop),
+                silenceStopUserSet = o.optBoolean("silenceStopUserSet", d.silenceStopUserSet),
                 silenceStopSec = o.optInt("silenceStopSec", d.silenceStopSec)
                     .coerceIn(MusicLimits.SILENCE_MIN_S, MusicLimits.SILENCE_MAX_S),
                 preferPlaybackCapture = o.optBoolean("preferPlaybackCapture", false),
@@ -313,3 +344,35 @@ internal fun needsMusicLaunchActivity(
     settings: MusicSettings,
 ): Boolean = !fromActivity || !hasRecordAudioPermission || requestProjection ||
     (settings.source != MusicSource.MIC && settings.preferPlaybackCapture)
+
+/**
+ * Tracks continuous silence for [MusicService]'s render loop and decides when silence auto-stop
+ * should fire. Resets cleanly whenever audio returns or [MusicSettings.silenceStop] is turned off.
+ */
+internal class MusicSilenceTracker {
+    var silentSinceMs: Long = -1L
+        private set
+
+    fun shouldStop(nowMs: Long, isSilent: Boolean, settings: MusicSettings): Boolean {
+        if (!isSilent || !settings.silenceStop) {
+            silentSinceMs = -1L
+            return false
+        }
+        if (silentSinceMs < 0L) silentSinceMs = nowMs
+        return nowMs - silentSinceMs >= settings.silenceStopMs()
+    }
+
+    fun silentDurationMs(nowMs: Long): Long =
+        if (silentSinceMs < 0L) 0L else (nowMs - silentSinceMs).coerceAtLeast(0L)
+}
+
+/**
+ * Target render-loop period for [MusicService]: 30 fps ([MusicLimits.FRAME_MS]) while audio is
+ * active or the ring is still fading out; 5 fps ([MusicLimits.SILENT_IDLE_FRAME_MS]) once silent
+ * and settled to black, well under [com.hilight.core.Engine.MUSIC_STALE_MS] (750 ms).
+ */
+internal fun musicFramePeriodMs(isSilent: Boolean, frame: IntArray): Long {
+    if (!isSilent) return MusicLimits.FRAME_MS
+    val dark = frame.all { (it and 0xFFFFFF) == 0 }
+    return if (dark) MusicLimits.SILENT_IDLE_FRAME_MS else MusicLimits.FRAME_MS
+}

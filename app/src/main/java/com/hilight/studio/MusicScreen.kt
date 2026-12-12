@@ -298,20 +298,28 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
                 format = { "${(it * 100).toInt()}%" },
             )
         }
-        PixelSlider(
-            label = stringResource(R.string.music_silence_stop),
-            value = settings.silenceStopSec.toFloat(),
-            range = MusicLimits.SILENCE_MIN_S.toFloat()..MusicLimits.SILENCE_MAX_S.toFloat(),
-            onChange = { v -> update { it.copy(silenceStopSec = v.toInt()) } },
-            format = { "${it.toInt()} s" },
-        )
         var askingAlwaysOn by remember { mutableStateOf(false) }
         ToggleRow(stringResource(R.string.music_always_on), settings.alwaysOn) { wanted ->
             if (wanted) askingAlwaysOn = true else update { it.copy(alwaysOn = false) }
         }
         if (settings.alwaysOn) {
             Caption(stringResource(R.string.music_always_on_caption))
+        }
+        ToggleRow(stringResource(R.string.music_silence_stop), settings.silenceStop) { wanted ->
+            update { it.withSilenceStop(wanted) }
+        }
+        if (settings.silenceStop) {
+            PixelSlider(
+                label = stringResource(R.string.music_silence_stop_delay),
+                value = settings.silenceStopSec.toFloat(),
+                range = MusicLimits.SILENCE_MIN_S.toFloat()..MusicLimits.SILENCE_MAX_S.toFloat(),
+                onChange = { v -> update { it.copy(silenceStopSec = v.toInt()) } },
+                format = { "${it.toInt()} s" },
+            )
         } else {
+            Caption(stringResource(R.string.music_silence_stop_off_caption))
+        }
+        if (!settings.alwaysOn) {
             ToggleRow(stringResource(R.string.music_long_session), settings.longSession) { wanted ->
                 update { it.copy(longSession = wanted) }
             }
@@ -347,13 +355,7 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
                     TextButton(
                         onClick = {
                             askingAlwaysOn = false
-                            update {
-                                it.copy(
-                                    alwaysOn = true,
-                                    alwaysOnBrightness = minOf(it.alwaysOnBrightness, it.maxBrightness)
-                                        .coerceIn(MusicLimits.BRIGHTNESS_MIN, MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX),
-                                )
-                            }
+                            update { it.enableAlwaysOn() }
                         },
                     ) { ButtonLabel(stringResource(R.string.music_always_on_warn_confirm)) }
                 },

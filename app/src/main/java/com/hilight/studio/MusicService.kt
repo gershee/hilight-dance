@@ -154,6 +154,7 @@ class MusicService : Service() {
     override fun onDestroy() {
         stopping = true
         runCatching { unregisterThermalGuard() }
+        runCatching { loop?.interrupt() }
         runCatching { loop?.join(1_000) }
         loop = null
         runCatching { media?.stop() }
@@ -185,7 +186,7 @@ class MusicService : Service() {
         var okFrames = 0
         var lastLogMs = t0
         var lastPublishMs = 0L
-        var silentSinceMs = -1L
+        val silenceTracker = MusicSilenceTracker()
         var noRendererSinceMs = -1L
         var lastStyle: String? = null
         val shuffle = MusicShuffle(java.util.Random())
@@ -277,15 +278,11 @@ class MusicService : Service() {
                 }
 
                 // --- stop conditions -------------------------------------------------------
-                if (snap.silent || current == null) {
-                    if (silentSinceMs < 0) silentSinceMs = now
-                    if (now - silentSinceMs >= settings.silenceStopMs()) {
-                        AppLog.i(TAG, "silent for ${(now - silentSinceMs) / 1000}s, stopping")
-                        stop(MusicStopReason.SILENCE)
-                        break
-                    }
-                } else {
-                    silentSinceMs = -1
+                val isSilent = snap.silent || current == null
+                if (silenceTracker.shouldStop(now, isSilent, settings)) {
+                    AppLog.i(TAG, "silent for ${silenceTracker.silentDurationMs(now) / 1000}s, stopping")
+                    stop(MusicStopReason.SILENCE)
+                    break
                 }
                 val remainingMs = store.musicRemainingMs()
                 if (!settings.alwaysOn && store.musicActive.value && remainingMs <= 0) {
@@ -331,11 +328,12 @@ class MusicService : Service() {
                 if (now - lastLogMs >= LOG_MS) {
                     lastLogMs = now
                     val remStr = if (settings.alwaysOn) "always-on" else "${store.musicRemainingMs() / 1000}s"
+                    val silenceStr = if (settings.silenceStop) "${settings.silenceStopSec}s" else "off"
                     AppLog.i(
                         TAG,
                         "fps=$fps feed=${current?.feed} link=${lastResult.code} ok=$okFrames/$frames " +
                             "style=$styleKey art=${track.palette?.size ?: 0} track=${track.serial} " +
-                            "silent=${snap.silent} bpm=${snap.bpm.toInt()} beats=${snap.beatCount} " +
+                            "silent=${snap.silent} silenceStop=$silenceStr bpm=${snap.bpm.toInt()} beats=${snap.beatCount} " +
                             "rms=${"%.4f".format(snap.loudness)} levels=" +
                             snap.levels.joinToString(",") { "%.2f".format(it) } +
                             " visSilent=$visualizerSilent micZeros=$micBlocked " +
@@ -345,7 +343,8 @@ class MusicService : Service() {
                 }
 
                 val spent = SystemClock.elapsedRealtime() - frameStart
-                val sleep = MusicLimits.FRAME_MS - spent
+                val periodMs = musicFramePeriodMs(isSilent, frame)
+                val sleep = periodMs - spent
                 if (sleep > 0) Thread.sleep(sleep)
             }
         } catch (_: InterruptedException) {

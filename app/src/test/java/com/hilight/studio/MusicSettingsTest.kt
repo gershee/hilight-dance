@@ -17,6 +17,8 @@ class MusicSettingsTest {
         assertEquals(60, defaults.longSessionMinutes)
         assertFalse(defaults.alwaysOn)
         assertEquals(MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX, defaults.alwaysOnBrightness, 1e-6f)
+        assertTrue(defaults.silenceStop)
+        assertFalse(defaults.silenceStopUserSet)
 
         val s = MusicSettings(
             source = MusicSource.BOTH,
@@ -30,6 +32,8 @@ class MusicSettingsTest {
             longSessionMinutes = 45,
             alwaysOn = true,
             alwaysOnBrightness = 0.25f,
+            silenceStop = false,
+            silenceStopUserSet = true,
             silenceStopSec = 60,
             preferPlaybackCapture = true,
             shuffle = true,
@@ -262,6 +266,90 @@ class MusicSettingsTest {
                 requestProjection = false,
                 settings = MusicSettings(source = MusicSource.PHONE, preferPlaybackCapture = true),
             )
+        )
+    }
+
+    @Test
+    fun `silence stop defaults to true on missing prefs key and round trips false`() {
+        val legacy = MusicSettings.fromJson(JSONObject("""{"alwaysOn":true,"silenceStopSec":45}"""))
+        assertTrue(legacy.silenceStop)
+        assertFalse(legacy.silenceStopUserSet)
+        assertEquals(45, legacy.silenceStopSec)
+        assertEquals(45_000L, legacy.silenceStopMs())
+
+        val disabled = legacy.withSilenceStop(false)
+        assertFalse(disabled.silenceStop)
+        assertTrue(disabled.silenceStopUserSet)
+        assertEquals(Long.MAX_VALUE, disabled.silenceStopMs())
+        assertEquals(45, disabled.silenceStopSec)
+
+        val roundTripped = MusicSettings.fromJson(JSONObject(disabled.toPrefsJson().toString()))
+        assertEquals(disabled, roundTripped)
+        assertFalse(roundTripped.silenceStop)
+        assertTrue(roundTripped.silenceStopUserSet)
+    }
+
+    @Test
+    fun `always-on defaults silence stop off only when user has not explicitly set it`() {
+        // First time enabling Always-on with untouched silenceStop -> defaults to off.
+        val firstEnable = MusicSettings(maxBrightness = 0.8f).enableAlwaysOn()
+        assertTrue(firstEnable.alwaysOn)
+        assertFalse(firstEnable.silenceStop)
+        assertFalse(firstEnable.silenceStopUserSet)
+        assertEquals(MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX, firstEnable.alwaysOnBrightness, 1e-6f)
+
+        // User explicitly turns Stop after silence back on, then toggles Always-on off and on.
+        val userOptedIn = firstEnable.withSilenceStop(true)
+        assertTrue(userOptedIn.silenceStop)
+        assertTrue(userOptedIn.silenceStopUserSet)
+        val reEnabled = userOptedIn.copy(alwaysOn = false).enableAlwaysOn()
+        assertTrue(reEnabled.alwaysOn)
+        assertTrue(reEnabled.silenceStop)
+
+        // User explicitly sets Stop after silence on BEFORE ever enabling Always-on -> preserved.
+        val presetOn = MusicSettings().withSilenceStop(true).enableAlwaysOn()
+        assertTrue(presetOn.alwaysOn)
+        assertTrue(presetOn.silenceStop)
+    }
+
+    @Test
+    fun `silence tracker stops only when enabled and resets on audio or toggle`() {
+        val tracker = MusicSilenceTracker()
+        val off = MusicSettings(alwaysOn = true, silenceStop = false, silenceStopSec = 10)
+        assertFalse(tracker.shouldStop(0L, isSilent = true, settings = off))
+        assertFalse(tracker.shouldStop(10_000L, isSilent = true, settings = off))
+        assertFalse(tracker.shouldStop(3_600_000L, isSilent = true, settings = off))
+        assertEquals(-1L, tracker.silentSinceMs)
+
+        // Turning silenceStop back on mid-silence starts a fresh countdown.
+        val on = off.withSilenceStop(true)
+        assertFalse(tracker.shouldStop(3_600_000L, isSilent = true, settings = on))
+        assertEquals(3_600_000L, tracker.silentSinceMs)
+        assertFalse(tracker.shouldStop(3_609_999L, isSilent = true, settings = on))
+        assertTrue(tracker.shouldStop(3_610_000L, isSilent = true, settings = on))
+        assertEquals(10_000L, tracker.silentDurationMs(3_610_000L))
+
+        // Audio returning resets the silence timer.
+        assertFalse(tracker.shouldStop(3_611_000L, isSilent = false, settings = on))
+        assertEquals(-1L, tracker.silentSinceMs)
+        assertEquals(0L, tracker.silentDurationMs(3_611_000L))
+        assertFalse(tracker.shouldStop(3_612_000L, isSilent = true, settings = on))
+        assertFalse(tracker.shouldStop(3_621_999L, isSilent = true, settings = on))
+        assertTrue(tracker.shouldStop(3_622_000L, isSilent = true, settings = on))
+    }
+
+    @Test
+    fun `frame pacing drops to low idle rate only when silent and settled to black`() {
+        val darkFrame = IntArray(LED_COUNT) { 0xFF000000.toInt() }
+        val litFrame = IntArray(LED_COUNT) { 0xFF000000.toInt() }.also { it[2] = 0xFF123456.toInt() }
+
+        assertEquals(MusicLimits.FRAME_MS, musicFramePeriodMs(isSilent = false, frame = litFrame))
+        assertEquals(MusicLimits.FRAME_MS, musicFramePeriodMs(isSilent = false, frame = darkFrame))
+        assertEquals(MusicLimits.FRAME_MS, musicFramePeriodMs(isSilent = true, frame = litFrame))
+        assertEquals(MusicLimits.SILENT_IDLE_FRAME_MS, musicFramePeriodMs(isSilent = true, frame = darkFrame))
+        assertTrue(
+            "Idle frame period must stay well below Engine.MUSIC_STALE_MS",
+            MusicLimits.SILENT_IDLE_FRAME_MS < com.hilight.core.Engine.MUSIC_STALE_MS,
         )
     }
 }
