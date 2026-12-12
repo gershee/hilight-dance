@@ -425,6 +425,8 @@ class Store private constructor(private val app: Context) {
     /** Set when a session starts (or its cap is deliberately changed): the next push arms it. */
     @Volatile private var musicArmPending = false
     @Volatile private var musicStartedElapsedMs = 0L
+    @Volatile private var musicThermalScale = 1.0f
+    @Volatile private var musicThermalDimmed = false
     private val musicLink = MusicLink(app)
 
     private val _resumeMusicAfterRestart =
@@ -1404,12 +1406,16 @@ class Store private constructor(private val app: Context) {
         _music.value = m
         prefs.edit().putString("music", m.toPrefsJson().toString()).apply()
         if (!_musicActive.value) return
-        if (old.longSession != m.longSession || old.longSessionMinutes != m.longSessionMinutes) {
+        if (old.alwaysOn != m.alwaysOn || old.longSession != m.longSession ||
+            old.longSessionMinutes != m.longSessionMinutes
+        ) {
             // A deliberate change of the session cap re-arms the renderer window. The app-side cap
             // still counts from the original start.
             musicArmPending = true
         }
-        if (old.maxBrightness != m.maxBrightness || musicArmPending) pushCurrent(arm = true)
+        if (old.maxBrightness != m.maxBrightness || old.alwaysOnBrightness != m.alwaysOnBrightness ||
+            musicArmPending
+        ) pushCurrent(arm = musicArmPending)
         MusicTile.refresh(app)
     }
 
@@ -1440,9 +1446,11 @@ class Store private constructor(private val app: Context) {
     internal fun onMusicServiceStarted() {
         cancelMusicResumeNotification()
         if (_musicActive.value) return
-        Log.i(TAG, "music: session started (${_music.value.style.key}, ${_music.value.source.key}, " +
-            "cap ${_music.value.sessionMs() / 1000}s)")
+        val capLabel = if (_music.value.alwaysOn) "always-on" else "${_music.value.sessionMs() / 1000}s"
+        Log.i(TAG, "music: session started (${_music.value.style.key}, ${_music.value.source.key}, cap $capLabel)")
         musicStartedElapsedMs = SystemClock.elapsedRealtime()
+        musicThermalScale = 1.0f
+        musicThermalDimmed = false
         musicArmPending = true
         _musicLastStop.value = null
         _musicActive.value = true
@@ -1480,6 +1488,8 @@ class Store private constructor(private val app: Context) {
         }
         _musicLive.value = MusicLive()
         _musicBlocked.value = null
+        musicThermalScale = 1.0f
+        musicThermalDimmed = false
         musicLink.closeAsync()
         MusicService.stop(app)
         MusicTile.refresh(app)
@@ -1552,11 +1562,22 @@ class Store private constructor(private val app: Context) {
         musicLink.close()
     }
 
-    /** Milliseconds left before the app-side session cap stops the music. */
+    /** Milliseconds left before the app-side session cap stops the music, or [MusicLimits.UNLIMITED_REMAINING_MS]. */
     fun musicRemainingMs(): Long {
         if (!_musicActive.value) return 0
+        if (_music.value.alwaysOn) return MusicLimits.UNLIMITED_REMAINING_MS
         val elapsed = SystemClock.elapsedRealtime() - musicStartedElapsedMs
         return (_music.value.sessionMs() - elapsed).coerceAtLeast(0)
+    }
+
+    internal fun setMusicThermalState(scale: Float, dimmed: Boolean) {
+        val clamped = scale.coerceIn(0f, 1f)
+        val changed = musicThermalScale != clamped || musicThermalDimmed != dimmed
+        musicThermalScale = clamped
+        musicThermalDimmed = dimmed
+        if (changed && _musicActive.value) {
+            main.post { if (_musicActive.value) pushCurrent(arm = false) }
+        }
     }
 
     internal fun updateMusicLive(live: MusicLive) {
@@ -2098,17 +2119,22 @@ class Store private constructor(private val app: Context) {
         }
         val revision = ++stateRevision
         val musicSettings = _music.value
+        val musicTimeoutMs = if (musicSettings.alwaysOn) {
+            com.hilight.core.Engine.MAX_MUSIC_SESSION_MS.toInt()
+        } else {
+            musicSettings.sessionMs().toInt()
+        }
         val json = Bridge.stateJson(
             rendererEnabled,
             _priority.value, _ambient.value, alert,
-            if (musicOn) musicSettings.sessionMs().toInt() else _ambientTimeoutMs.value,
+            if (musicOn) musicTimeoutMs else _ambientTimeoutMs.value,
             arm, dimFactor(),
             privacyRules = _privacyRules.value,
             privacyObserverEnabled = privacyAllowed,
             privacyOutputEnabled = privacyAllowed,
             stateRevision = revision,
             manualBlackClearRequestId = effectiveManualRequestId,
-            ambientOverride = if (musicOn) musicSettings.rendererJson() else null,
+            ambientOverride = if (musicOn) musicSettings.rendererJson(musicThermalScale) else null,
             selfPackage = app.packageName,
         )
         if (musicOn && arm) musicArmPending = false

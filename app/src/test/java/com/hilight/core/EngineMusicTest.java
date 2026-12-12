@@ -19,10 +19,16 @@ public final class EngineMusicTest {
     private static final int RED = 0xFFFF0000;
 
     private static String musicState(boolean arm, boolean longSession, long timeoutMs, double cap) {
+        return musicState(arm, longSession, false, timeoutMs, cap);
+    }
+
+    private static String musicState(
+            boolean arm, boolean longSession, boolean alwaysOn, long timeoutMs, double cap) {
         return "{\"enabled\":true,\"arm\":" + arm + ",\"ambientTimeoutMs\":" + timeoutMs
                 + ",\"selfPackage\":\"com.hilight.studio\""
                 + ",\"ambient\":{\"mode\":\"music\",\"brightness\":" + cap
-                + ",\"longSession\":" + longSession + "}}";
+                + ",\"longSession\":" + longSession
+                + ",\"alwaysOn\":" + alwaysOn + "}}";
     }
 
     private static int[] fill(int color) {
@@ -161,11 +167,72 @@ public final class EngineMusicTest {
         assertEquals(Engine.MAX_AMBIENT_TIMEOUT_MS,
                 new JSONObject(engine.status()).getLong("timeoutMs"));
 
-        // A raw document cannot smuggle longSession onto a non-music look.
+        // A raw document cannot smuggle longSession or alwaysOn onto a non-music look.
         engine.setState("{\"enabled\":false,\"ambientTimeoutMs\":" + thirtyMin
-                + ",\"ambient\":{\"mode\":\"solid\",\"longSession\":true}}");
+                + ",\"ambient\":{\"mode\":\"solid\",\"longSession\":true,\"alwaysOn\":true}}");
         assertEquals(Engine.MAX_AMBIENT_TIMEOUT_MS,
                 new JSONObject(engine.status()).getLong("timeoutMs"));
+        assertFalse(new JSONObject(engine.status()).getBoolean("musicAlwaysOn"));
+    }
+
+    @Test
+    public void alwaysOnMusicAllowsUnlimitedWindowAndCapsBrightness() throws Exception {
+        Rig rig = new Rig();
+        Engine engine = rig.newEngine();
+        rig.at(1_000);
+        engine.setState(musicState(true, true, true, Engine.MAX_MUSIC_SESSION_MS, 1.0));
+        assertTrue(new JSONObject(engine.status()).getBoolean("musicAlwaysOn"));
+
+        // Even asking for 1.0 brightness is capped at 0.4 in always-on mode.
+        engine.pushMusicFrame(fill(0xFFFFFFFF));
+        rig.tick(engine, 1_010);
+        assertTrue(rig.lights.isSessionOpen());
+        assertEquals(
+                Renderer.scale(0xFFFFFFFF, Engine.MUSIC_ALWAYS_ON_MAX_BRIGHTNESS),
+                rig.io.lastColor());
+
+        // Transient dark trough before a long pause so SafetyGuard does not count a 5-hour stall.
+        rig.at(1_040);
+        engine.pushMusicFrame(fill(0xFF000000));
+        rig.tick(engine, 1_043);
+        assertFalse(rig.lights.isSessionOpen());
+
+        // Still running 5 hours later as long as fresh frames arrive (well past MAX_MUSIC_SESSION_MS).
+        long fiveHoursLater = 5 * 60 * 60_000L;
+        rig.at(fiveHoursLater);
+        engine.pushMusicFrame(fill(0xFFFFFFFF));
+        rig.tick(engine, fiveHoursLater + 10);
+        assertTrue(rig.lights.isSessionOpen());
+
+        // Thermal-dimmed brightness (50% of 0.4 = 0.2) is respected below the 0.4 cap.
+        engine.setState(musicState(false, true, true, Engine.MAX_MUSIC_SESSION_MS, 0.2));
+        rig.at(fiveHoursLater + 40);
+        engine.pushMusicFrame(fill(0xFFFFFFFF));
+        rig.tick(engine, fiveHoursLater + 45);
+        assertEquals(Renderer.scale(0xFFFFFFFF, 0.2), rig.io.lastColor());
+
+        // Stale-frame cleanup still releases the LEDs cleanly in always-on mode.
+        rig.driveToTerminal(engine, fiveHoursLater + 45 + Engine.MUSIC_STALE_MS + 50);
+        assertFalse(rig.lights.isSessionOpen());
+        assertTrue(rig.lights.isBlackClearTerminal());
+    }
+
+    @Test
+    public void leavingAlwaysOnMusicClosesItsUnlimitedWindow() {
+        Rig rig = new Rig();
+        Engine engine = rig.newEngine();
+        rig.at(1_000);
+        engine.setState(musicState(true, true, true, Engine.MAX_MUSIC_SESSION_MS, 0.4));
+        engine.pushMusicFrame(fill(RED));
+        rig.tick(engine, 1_010);
+        assertTrue(rig.lights.isSessionOpen());
+
+        rig.at(2_000);
+        engine.setState("{\"enabled\":true,\"arm\":false,\"ambientTimeoutMs\":300000,"
+                + "\"ambient\":{\"mode\":\"solid\",\"color\":4278255360}}");
+        rig.driveToTerminal(engine, 2_010);
+        assertFalse(rig.lights.isSessionOpen());
+        assertTrue(rig.io.firstColors.stream().noneMatch(c -> c == 0xFF00FF00));
     }
 
     @Test

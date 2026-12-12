@@ -1,5 +1,6 @@
 package com.hilight.studio
 
+import android.os.PowerManager
 import androidx.annotation.StringRes
 import org.json.JSONArray
 import org.json.JSONObject
@@ -84,6 +85,21 @@ enum class MusicStopReason(@StringRes val labelRes: Int) {
     CAPTURE_FAILED(R.string.music_stop_capture_failed),
     MASTER_OFF(R.string.music_stop_master_off),
     SERVICE_GONE(R.string.music_stop_service_gone),
+    THERMAL(R.string.music_stop_thermal),
+}
+
+enum class ThermalAction { NORMAL, DIM_HALF, STOP }
+
+fun thermalActionForStatus(status: Int): ThermalAction = when {
+    status >= PowerManager.THERMAL_STATUS_SEVERE -> ThermalAction.STOP
+    status >= PowerManager.THERMAL_STATUS_MODERATE -> ThermalAction.DIM_HALF
+    else -> ThermalAction.NORMAL
+}
+
+fun thermalScaleForAction(action: ThermalAction): Float = when (action) {
+    ThermalAction.NORMAL -> 1.0f
+    ThermalAction.DIM_HALF -> 0.5f
+    ThermalAction.STOP -> 0.0f
 }
 
 /** Smooth styles only: flashing ones (Pulse, Burst) have to be added to the bag on purpose. */
@@ -98,7 +114,7 @@ object MusicLimits {
     const val FRAME_MS = 33L
     /** Session length without the long-session opt-in: the renderer's ordinary ambient ceiling. */
     const val SHORT_SESSION_MS = 5 * 60_000L
-    const val LONG_SESSION_DEFAULT_MIN = 30
+    const val LONG_SESSION_DEFAULT_MIN = 60
     const val LONG_SESSION_MIN_MIN = 10
     /** Matches the renderer's own ceiling, Engine.MAX_MUSIC_SESSION_MS. */
     const val LONG_SESSION_MAX_MIN = 60
@@ -107,6 +123,8 @@ object MusicLimits {
     const val SILENCE_MAX_S = 120
     const val BRIGHTNESS_MIN = 0.1f
     const val BRIGHTNESS_DEFAULT = 0.7f
+    const val ALWAYS_ON_BRIGHTNESS_MAX = 0.4f
+    const val UNLIMITED_REMAINING_MS = -1L
     /** Without a renderer to show anything, stop holding the microphone after this long. */
     const val NO_RENDERER_STOP_MS = 15_000L
 }
@@ -122,9 +140,12 @@ data class MusicSettings(
     val smoothing: Float = 0.5f,
     /** Global brightness cap, applied by the renderer to every music frame. */
     val maxBrightness: Float = MusicLimits.BRIGHTNESS_DEFAULT,
-    /** Explicit opt-in to sessions longer than the ordinary five-minute ceiling. */
-    val longSession: Boolean = false,
+    /** Long session (default on, 60 min on new installs). */
+    val longSession: Boolean = true,
     val longSessionMinutes: Int = MusicLimits.LONG_SESSION_DEFAULT_MIN,
+    /** Explicit opt-in to unlimited duration with lower brightness cap and thermal guard. */
+    val alwaysOn: Boolean = false,
+    val alwaysOnBrightness: Float = MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX,
     /** Stop on its own after this much continuous silence. */
     val silenceStopSec: Int = MusicLimits.SILENCE_DEFAULT_S,
     /** Phone audio: prefer playback capture (screen-capture consent) over the Visualizer. */
@@ -150,26 +171,35 @@ data class MusicSettings(
     fun mayFlash(): Boolean = if (shuffle) shuffleStyles.any { it.flashes } else style.flashes
 
     /** The hard session length the app enforces (and asks the renderer to enforce too). */
-    fun sessionMs(): Long =
-        if (longSession) {
-            longSessionMinutes.coerceIn(
-                MusicLimits.LONG_SESSION_MIN_MIN,
-                MusicLimits.LONG_SESSION_MAX_MIN,
-            ) * 60_000L
-        } else {
-            MusicLimits.SHORT_SESSION_MS
-        }
+    fun sessionMs(): Long = when {
+        alwaysOn -> Long.MAX_VALUE
+        longSession -> longSessionMinutes.coerceIn(
+            MusicLimits.LONG_SESSION_MIN_MIN,
+            MusicLimits.LONG_SESSION_MAX_MIN,
+        ) * 60_000L
+        else -> MusicLimits.SHORT_SESSION_MS
+    }
 
     fun silenceStopMs(): Long =
         silenceStopSec.coerceIn(MusicLimits.SILENCE_MIN_S, MusicLimits.SILENCE_MAX_S) * 1000L
 
     fun clampedBrightness(): Float = maxBrightness.coerceIn(MusicLimits.BRIGHTNESS_MIN, 1f)
 
+    fun clampedAlwaysOnBrightness(): Float =
+        alwaysOnBrightness.coerceIn(MusicLimits.BRIGHTNESS_MIN, MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX)
+
+    fun effectiveBrightness(thermalScale: Float = 1f): Float {
+        val base = if (alwaysOn) clampedAlwaysOnBrightness() else clampedBrightness()
+        val cap = if (alwaysOn) MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX else 1f
+        return (base * thermalScale.coerceIn(0f, 1f)).coerceIn(0.05f, cap)
+    }
+
     /** The ambient config the renderer sees while music is on. */
-    fun rendererJson(): JSONObject = JSONObject().apply {
+    fun rendererJson(thermalScale: Float = 1f): JSONObject = JSONObject().apply {
         put("mode", "music")
-        put("brightness", clampedBrightness().toDouble())
-        put("longSession", longSession)
+        put("brightness", effectiveBrightness(thermalScale).toDouble())
+        put("longSession", longSession || alwaysOn)
+        put("alwaysOn", alwaysOn)
         put("style", style.key)
     }
 
@@ -184,6 +214,8 @@ data class MusicSettings(
         put("maxBrightness", maxBrightness.toDouble())
         put("longSession", longSession)
         put("longSessionMinutes", longSessionMinutes)
+        put("alwaysOn", alwaysOn)
+        put("alwaysOnBrightness", alwaysOnBrightness.toDouble())
         put("silenceStopSec", silenceStopSec)
         put("preferPlaybackCapture", preferPlaybackCapture)
         put("shuffle", shuffle)
@@ -213,11 +245,13 @@ data class MusicSettings(
                 maxBrightness = o.optDouble("maxBrightness", d.maxBrightness.toDouble())
                     .toFloat().coerceIn(MusicLimits.BRIGHTNESS_MIN, 1f)
                     .let { if (it.isNaN()) d.maxBrightness else it },
-                // The long-session opt-in is deliberately never restored from storage: each app
-                // process starts with the safe five-minute ceiling until the user opts in again.
-                longSession = false,
+                longSession = o.optBoolean("longSession", d.longSession),
                 longSessionMinutes = o.optInt("longSessionMinutes", d.longSessionMinutes)
                     .coerceIn(MusicLimits.LONG_SESSION_MIN_MIN, MusicLimits.LONG_SESSION_MAX_MIN),
+                alwaysOn = o.optBoolean("alwaysOn", d.alwaysOn),
+                alwaysOnBrightness = o.optDouble("alwaysOnBrightness", d.alwaysOnBrightness.toDouble())
+                    .toFloat().let { if (it.isNaN()) d.alwaysOnBrightness else it }
+                    .coerceIn(MusicLimits.BRIGHTNESS_MIN, MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX),
                 silenceStopSec = o.optInt("silenceStopSec", d.silenceStopSec)
                     .coerceIn(MusicLimits.SILENCE_MIN_S, MusicLimits.SILENCE_MAX_S),
                 preferPlaybackCapture = o.optBoolean("preferPlaybackCapture", false),
@@ -262,4 +296,6 @@ data class MusicLive(
     val albumColors: List<Int> = emptyList(),
     /** Notification access is what lets us see the playing track; false = denied or off. */
     val mediaAccess: Boolean = true,
+    /** Thermal guard reduced brightness to 50% of the cap due to MODERATE thermal status. */
+    val thermalDimmed: Boolean = false,
 )

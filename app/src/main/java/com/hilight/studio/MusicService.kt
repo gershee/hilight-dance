@@ -16,6 +16,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.hilight.core.MusicAnalyzer
@@ -55,6 +56,10 @@ class MusicService : Service() {
     private val trackState = MusicTrackState()
     private var media: MusicMedia? = null
 
+    private var powerManager: PowerManager? = null
+    private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
+    @Volatile private var thermalDimmed = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -85,7 +90,7 @@ class MusicService : Service() {
         }
         if (withProjection) {
             val mpm = getSystemService(MediaProjectionManager::class.java)
-            val p = runCatching { mpm.getMediaProjection(projectionCode, projectionData!!) }
+            val p = runCatching { mpm.getMediaProjection(projectionCode, projectionData) }
                 .onFailure { Log.w(TAG, "getMediaProjection failed", it) }
                 .getOrNull()
             if (p != null) {
@@ -106,6 +111,10 @@ class MusicService : Service() {
             // Only while a session runs: track changes and artwork colours, never stored.
             media = MusicMedia(this, trackState).also { it.start() }
         }
+        if (registerThermalGuard()) {
+            // Device already SEVERE or worse before loop starts.
+            return START_NOT_STICKY
+        }
         if (loop == null) {
             stopping = false
             loop = Thread(::runLoop, "hilight-music").also { it.start() }
@@ -115,6 +124,7 @@ class MusicService : Service() {
 
     override fun onDestroy() {
         stopping = true
+        unregisterThermalGuard()
         loop?.join(1_000)
         loop = null
         media?.stop()
@@ -247,7 +257,8 @@ class MusicService : Service() {
                 } else {
                     silentSinceMs = -1
                 }
-                if (store.musicActive.value && store.musicRemainingMs() <= 0) {
+                val remainingMs = store.musicRemainingMs()
+                if (!settings.alwaysOn && store.musicActive.value && remainingMs <= 0) {
                     Log.i(TAG, "session cap reached, stopping")
                     stop(MusicStopReason.SESSION_CAP)
                     break
@@ -283,11 +294,13 @@ class MusicService : Service() {
                             style = styleKey,
                             albumColors = track.palette?.toList().orEmpty(),
                             mediaAccess = track.access,
+                            thermalDimmed = thermalDimmed,
                         )
                     )
                 }
                 if (now - lastLogMs >= LOG_MS) {
                     lastLogMs = now
+                    val remStr = if (settings.alwaysOn) "always-on" else "${store.musicRemainingMs() / 1000}s"
                     Log.i(
                         TAG,
                         "fps=$fps feed=${current?.feed} link=${lastResult.code} ok=$okFrames/$frames " +
@@ -296,8 +309,8 @@ class MusicService : Service() {
                             "rms=${"%.4f".format(snap.loudness)} levels=" +
                             snap.levels.joinToString(",") { "%.2f".format(it) } +
                             " visSilent=$visualizerSilent micZeros=$micBlocked " +
-                            "playbackBlocked=$playbackBlocked " +
-                            "remaining=${store.musicRemainingMs() / 1000}s",
+                            "playbackBlocked=$playbackBlocked thermalDim=$thermalDimmed " +
+                            "remaining=$remStr",
                     )
                 }
 
@@ -330,7 +343,7 @@ class MusicService : Service() {
             val p = projection
             val usePlayback = p != null && (settings.preferPlaybackCapture || visualizerFailed)
             if (usePlayback) {
-                phone = PcmCapture.playback(this, p!!).takeIf { it.start() }
+                phone = PcmCapture.playback(this, p).takeIf { it.start() }
                 if (phone == null) Log.w(TAG, "playback capture could not start")
             }
             if (phone == null) {
@@ -397,6 +410,95 @@ class MusicService : Service() {
         store.stopMusic(reason)
     }
 
+    /** Returns true if the device is already too hot and the service is stopping immediately. */
+    private fun registerThermalGuard(): Boolean {
+        val pm = powerManager ?: getSystemService(PowerManager::class.java)?.also { powerManager = it }
+            ?: return false
+        if (thermalListener == null) {
+            val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                handleThermalStatus(status)
+            }
+            val registered = runCatching { pm.addThermalStatusListener(mainExecutor, listener) }
+                .onFailure { Log.w(TAG, "could not register thermal status listener", it) }
+                .isSuccess
+            if (registered) thermalListener = listener
+        }
+        val current = runCatching { pm.currentThermalStatus }
+            .onFailure { Log.w(TAG, "could not read current thermal status", it) }
+            .getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+        return handleThermalStatus(current)
+    }
+
+    private fun unregisterThermalGuard() {
+        val pm = powerManager ?: return
+        val listener = thermalListener ?: return
+        thermalListener = null
+        runCatching { pm.removeThermalStatusListener(listener) }
+            .onFailure { Log.w(TAG, "could not unregister thermal status listener", it) }
+    }
+
+    private fun handleThermalStatus(status: Int): Boolean {
+        return when (thermalActionForStatus(status)) {
+            ThermalAction.STOP -> {
+                Log.w(TAG, "thermal status=$status (SEVERE+); stopping Music Mode")
+                thermalDimmed = false
+                store.setMusicThermalState(0f, false)
+                postThermalStopNotification()
+                stop(MusicStopReason.THERMAL)
+                stopSelf()
+                true
+            }
+            ThermalAction.DIM_HALF -> {
+                if (!thermalDimmed) Log.i(TAG, "thermal status=$status (MODERATE); dimming to 50% of cap")
+                thermalDimmed = true
+                store.setMusicThermalState(0.5f, true)
+                false
+            }
+            ThermalAction.NORMAL -> {
+                if (thermalDimmed) Log.i(TAG, "thermal status=$status (normal); restoring cap")
+                thermalDimmed = false
+                store.setMusicThermalState(1.0f, false)
+                false
+            }
+        }
+    }
+
+    private fun postThermalStopNotification() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            if (!nm.areNotificationsEnabled()) return
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    THERMAL_CHANNEL,
+                    getString(R.string.music_thermal_channel),
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                )
+            )
+            if (nm.getNotificationChannel(THERMAL_CHANNEL)?.importance ==
+                NotificationManager.IMPORTANCE_NONE
+            ) return
+            val open = PendingIntent.getActivity(
+                this, 3,
+                Intent(this, MainActivity::class.java).setAction(MainActivity.OPEN_MUSIC_ACTION),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val body = getString(R.string.music_thermal_notice_body)
+            nm.notify(
+                THERMAL_NOTIFICATION_ID,
+                Notification.Builder(this, THERMAL_CHANNEL)
+                    .setSmallIcon(R.drawable.hilight_logo)
+                    .setContentTitle(getString(R.string.music_thermal_notice_title))
+                    .setContentText(body)
+                    .setStyle(Notification.BigTextStyle().bigText(body))
+                    .setContentIntent(open)
+                    .setAutoCancel(true)
+                    .setCategory(Notification.CATEGORY_STATUS)
+                    .setLocalOnly(true)
+                    .build(),
+            )
+        }.onFailure { Log.w(TAG, "could not post thermal stop notification", it) }
+    }
+
     private fun notification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
@@ -433,7 +535,9 @@ class MusicService : Service() {
     companion object {
         private const val TAG = "HiLightMusic"
         private const val CHANNEL = "music"
+        private const val THERMAL_CHANNEL = "music_thermal"
         private const val NOTIFICATION_ID = 0x4D55
+        private const val THERMAL_NOTIFICATION_ID = 0x4D56
         const val ACTION_STOP = "com.hilight.studio.music.STOP"
         const val EXTRA_RESULT_CODE = "projectionResultCode"
         const val EXTRA_RESULT_DATA = "projectionResultData"

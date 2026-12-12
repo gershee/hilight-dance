@@ -1,5 +1,6 @@
 package com.hilight.studio
 
+import android.os.PowerManager
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,7 +11,13 @@ import org.junit.Test
 class MusicSettingsTest {
 
     @Test
-    fun `settings round trip but the long session opt-in is never restored`() {
+    fun `settings round trip and new installs default to 60 min long session`() {
+        val defaults = MusicSettings()
+        assertTrue(defaults.longSession)
+        assertEquals(60, defaults.longSessionMinutes)
+        assertFalse(defaults.alwaysOn)
+        assertEquals(MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX, defaults.alwaysOnBrightness, 1e-6f)
+
         val s = MusicSettings(
             source = MusicSource.BOTH,
             style = MusicStyle.RIPPLE,
@@ -21,6 +28,8 @@ class MusicSettingsTest {
             maxBrightness = 0.4f,
             longSession = true,
             longSessionMinutes = 45,
+            alwaysOn = true,
+            alwaysOnBrightness = 0.25f,
             silenceStopSec = 60,
             preferPlaybackCapture = true,
             shuffle = true,
@@ -28,7 +37,7 @@ class MusicSettingsTest {
             shuffleDwellSec = 15,
         )
         val back = MusicSettings.fromJson(JSONObject(s.toPrefsJson().toString()))
-        assertEquals(s.copy(longSession = false), back)
+        assertEquals(s, back)
     }
 
     @Test
@@ -36,7 +45,7 @@ class MusicSettingsTest {
         val back = MusicSettings.fromJson(
             JSONObject(
                 """{"source":"radio","style":"strobe","sensitivity":9,"smoothing":-3,
-                   "maxBrightness":7,"longSessionMinutes":9999,"silenceStopSec":0}"""
+                   "maxBrightness":7,"alwaysOnBrightness":0.95,"longSessionMinutes":9999,"silenceStopSec":0}"""
             )
         )
         assertEquals(MusicSource.MIC, back.source)
@@ -44,18 +53,51 @@ class MusicSettingsTest {
         assertEquals(1f, back.sensitivity)
         assertEquals(0f, back.smoothing)
         assertEquals(1f, back.maxBrightness)
+        assertEquals(MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX, back.alwaysOnBrightness, 1e-6f)
         assertEquals(MusicLimits.LONG_SESSION_MAX_MIN, back.longSessionMinutes)
         assertEquals(MusicLimits.SILENCE_MIN_S, back.silenceStopSec)
     }
 
     @Test
-    fun `session length is five minutes unless explicitly opted in`() {
-        assertEquals(5 * 60_000L, MusicSettings().sessionMs())
-        assertEquals(30 * 60_000L, MusicSettings(longSession = true).sessionMs())
+    fun `session length respects short, long, and always-on modes`() {
+        assertEquals(60 * 60_000L, MusicSettings().sessionMs())
+        assertEquals(5 * 60_000L, MusicSettings(longSession = false).sessionMs())
+        assertEquals(30 * 60_000L, MusicSettings(longSession = true, longSessionMinutes = 30).sessionMs())
         assertEquals(
             MusicLimits.LONG_SESSION_MAX_MIN * 60_000L,
             MusicSettings(longSession = true, longSessionMinutes = 500).sessionMs(),
         )
+        assertEquals(Long.MAX_VALUE, MusicSettings(alwaysOn = true).sessionMs())
+    }
+
+    @Test
+    fun `always-on caps brightness at 0_4 and thermal guard scales appropriately`() {
+        val alwaysOn = MusicSettings(maxBrightness = 0.9f, alwaysOn = true, alwaysOnBrightness = 0.4f)
+        assertEquals(0.4f, alwaysOn.effectiveBrightness(1.0f), 1e-6f)
+        assertEquals(0.2f, alwaysOn.effectiveBrightness(0.5f), 1e-6f)
+        val doc = alwaysOn.rendererJson(0.5f)
+        assertTrue(doc.getBoolean("alwaysOn"))
+        assertTrue(doc.getBoolean("longSession"))
+        assertEquals(0.2, doc.getDouble("brightness"), 1e-6)
+
+        // Floor of 0.05 applies even if dimmed below 0.1.
+        val lowAlwaysOn = MusicSettings(alwaysOn = true, alwaysOnBrightness = 0.1f)
+        assertEquals(0.05f, lowAlwaysOn.effectiveBrightness(0.5f), 1e-6f)
+    }
+
+    @Test
+    fun `thermal status maps to normal, half dim, and stop`() {
+        assertEquals(ThermalAction.NORMAL, thermalActionForStatus(PowerManager.THERMAL_STATUS_NONE))
+        assertEquals(ThermalAction.NORMAL, thermalActionForStatus(PowerManager.THERMAL_STATUS_LIGHT))
+        assertEquals(ThermalAction.DIM_HALF, thermalActionForStatus(PowerManager.THERMAL_STATUS_MODERATE))
+        assertEquals(ThermalAction.STOP, thermalActionForStatus(PowerManager.THERMAL_STATUS_SEVERE))
+        assertEquals(ThermalAction.STOP, thermalActionForStatus(PowerManager.THERMAL_STATUS_CRITICAL))
+        assertEquals(ThermalAction.STOP, thermalActionForStatus(PowerManager.THERMAL_STATUS_EMERGENCY))
+        assertEquals(ThermalAction.STOP, thermalActionForStatus(PowerManager.THERMAL_STATUS_SHUTDOWN))
+
+        assertEquals(1.0f, thermalScaleForAction(ThermalAction.NORMAL), 1e-6f)
+        assertEquals(0.5f, thermalScaleForAction(ThermalAction.DIM_HALF), 1e-6f)
+        assertEquals(0.0f, thermalScaleForAction(ThermalAction.STOP), 1e-6f)
     }
 
     @Test
@@ -129,7 +171,7 @@ class MusicSettingsTest {
         assertEquals(MusicLimits.BRIGHTNESS_MIN.toDouble(), amb.getDouble("brightness"), 1e-6)
         assertTrue(amb.getBoolean("longSession"))
         assertEquals("com.hilight.studio", doc.getString("selfPackage"))
-        assertEquals(30 * 60_000, doc.getInt("ambientTimeoutMs"))
+        assertEquals(60 * 60_000, doc.getInt("ambientTimeoutMs"))
     }
 
     @Test

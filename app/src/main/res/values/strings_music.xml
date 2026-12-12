@@ -6,6 +6,8 @@
     <string name="music_tile_label">Music</string>
     <string name="music_status_off">Off. The ring follows room audio or what the phone is playing.</string>
     <string name="music_status_live">%1$s · %2$s · %3$d fps · %4$s left</string>
+    <string name="music_status_live_always_on">%1$s · %2$s · %3$d fps · always on</string>
+    <string name="music_thermal_dimmed">Phone is warm — brightness dimmed to 50%% of cap.</string>
     <string name="music_bpm">%1$d BPM</string>
     <string name="music_status_stopped">Stopped: %1$s</string>
     <string name="music_link_line">Renderer: %1$s · stream: %2$s</string>
@@ -74,6 +76,12 @@
     <string name="music_long_session_minutes">Session length</string>
     <string name="music_session_short_caption">Sessions end after 5 minutes, and the usual duty-cycle guard applies (the ring rests once it has been lit for half of ten minutes).</string>
     <string name="music_session_long_caption">Sessions end after %1$d minutes. The duty guard is relaxed to 90%%; brightness still tapers under sustained light.</string>
+    <string name="music_always_on">Always on (no time limit)</string>
+    <string name="music_always_on_caption">No session timer. Brightness is capped at 40%% (adjustable lower), silence auto-stop and duty-cycle guards stay on, and Music Mode dims at warm or stops at hot thermal states.</string>
+    <string name="music_always_on_warn_title">Enable Always on?</string>
+    <string name="music_always_on_warn_body">Removes the session time limit. Brightness stays capped at 40%% or lower, silence auto-stop and duty guards remain active, and thermal protection will dim or stop the ring if the phone gets warm. Long continuous LED use may still affect battery and hardware longevity.</string>
+    <string name="music_always_on_warn_confirm">Enable Always on</string>
+    <string name="music_always_on_brightness_note">Always on caps brightness at 40%%; lower it further if desired.</string>
     <string name="music_long_warn1_title">Run the ring longer?</string>
     <string name="music_long_warn1_body">Stock HiLight only flashes briefly. There is no published guidance on how long this array may stay lit, so long sessions are at your own risk.</string>
     <string name="music_long_warn2_title">Long sessions are capped</string>
@@ -92,9 +100,13 @@
     <string name="music_stop_capture_failed">audio input could not start</string>
     <string name="music_stop_master_off">HiLight switched off</string>
     <string name="music_stop_service_gone">the music service was stopped by Android</string>
+    <string name="music_stop_thermal">phone got too warm (thermal protection)</string>
 
     <string name="music_channel_name">Music Mode</string>
     <string name="music_notification_title">Music Mode is on</string>
     <string name="music_notification_text">HiLight is following the audio. Nothing is recorded.</string>
     <string name="music_notification_stop">Stop</string>
+    <string name="music_thermal_channel">Thermal protection</string>
+    <string name="music_thermal_notice_title">Music Mode stopped (phone warm)</string>
+    <string name="music_thermal_notice_body">HiLight stopped Music Mode because the device reached a high thermal state. Let the phone cool down before restarting.</string>
 </resources>

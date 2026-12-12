@@ -71,6 +71,7 @@ public final class Engine {
     /** Hard brightness floor/ceiling for the music cap carried in the ambient config. */
     static final double MUSIC_MIN_BRIGHTNESS = 0.05;
     static final double MUSIC_DEFAULT_BRIGHTNESS = 0.8;
+    public static final double MUSIC_ALWAYS_ON_MAX_BRIGHTNESS = 0.4;
     static final int MAX_MUSIC_LEDS = 64;
     static final int USER_PRIORITY_MIN = -10;
     static final int USER_PRIORITY_MAX = 10;
@@ -128,6 +129,7 @@ public final class Engine {
     /** Guard used instead of {@link #safety} while an opted-in long music session is showing. */
     private final SafetyGuard musicSafety;
     private boolean musicLongSession;
+    private boolean musicAlwaysOn;
     /**
      * Latest streamed music frame. Kept under its own lock so a binder/socket thread delivering 30
      * frames a second never waits behind a tick that is busy in LightsBackend I/O.
@@ -298,6 +300,7 @@ public final class Engine {
                     )
             );
             musicLongSession = isLongMusicSession(o);
+            musicAlwaysOn = isAlwaysOnMusicSession(o);
             String selfPackage = o.optString("selfPackage", "");
             privacyIgnoredPackage = selfPackage == null ? "" : selfPackage;
             if (!isMusic(o.optJSONObject("ambient"))) {
@@ -316,7 +319,7 @@ public final class Engine {
             // sends it, but the bootstrap file the app drops for a not-yet-running helper is just
             // {"enabled":false}, and defaulting to true let that open a window nobody asked for.
             if (o.optBoolean("arm", false)) {
-                gate.armAmbient(elapsedRealtime, ambientTimeoutMs);
+                gate.armAmbient(elapsedRealtime, musicAlwaysOn ? Long.MAX_VALUE : ambientTimeoutMs);
             } else if (leavingMusic) {
                 // Stopping music closes the window it opened. Otherwise the ordinary look would
                 // inherit up to an hour of music window that the user never armed for it; the
@@ -401,6 +404,7 @@ public final class Engine {
                 o.put("resting", activeGuard().isResting());
                 o.put("dutyPct", activeGuard().dutyPercent());
                 o.put("musicLongSession", musicLongSession);
+                o.put("musicAlwaysOn", musicAlwaysOn);
                 synchronized (musicLock) {
                     o.put("musicFramesReceived", musicFramesReceived);
                     o.put("musicFrameAgeMs", musicFrameAt == Long.MIN_VALUE
@@ -652,7 +656,8 @@ public final class Engine {
             src = musicFrame;
         }
         if (src == null || !isMusicStreamFresh(elapsedRealtime)) return out;
-        double cap = Math.max(MUSIC_MIN_BRIGHTNESS, Math.min(1.0,
+        double maxCap = cfg.optBoolean("alwaysOn", false) ? MUSIC_ALWAYS_ON_MAX_BRIGHTNESS : 1.0;
+        double cap = Math.max(MUSIC_MIN_BRIGHTNESS, Math.min(maxCap,
                 cfg.optDouble("brightness", MUSIC_DEFAULT_BRIGHTNESS)));
         for (int i = 0; i < n; i++) out[i] = Renderer.scale(src[i % src.length], cap);
         return out;
@@ -662,9 +667,15 @@ public final class Engine {
         return cfg != null && "music".equals(cfg.optString("mode", ""));
     }
 
+    static boolean isAlwaysOnMusicSession(JSONObject state) {
+        JSONObject ambient = state.optJSONObject("ambient");
+        return isMusic(ambient) && ambient.optBoolean("alwaysOn", false);
+    }
+
     static boolean isLongMusicSession(JSONObject state) {
         JSONObject ambient = state.optJSONObject("ambient");
-        return isMusic(ambient) && ambient.optBoolean("longSession", false);
+        return isMusic(ambient) && (ambient.optBoolean("longSession", false)
+                || ambient.optBoolean("alwaysOn", false));
     }
 
     static long maxAmbientTimeoutMs(JSONObject state) {

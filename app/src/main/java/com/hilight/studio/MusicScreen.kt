@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -55,12 +56,18 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
         PixelToggleRow(
             title = stringResource(R.string.music_title),
             subtitle = when {
+                active && settings.alwaysOn -> stringResource(
+                    R.string.music_status_live_always_on,
+                    stringResource(live.feed.labelRes),
+                    if (live.bpm > 0) stringResource(R.string.music_bpm, live.bpm) else "—",
+                    live.fps,
+                )
                 active -> stringResource(
                     R.string.music_status_live,
                     stringResource(live.feed.labelRes),
                     if (live.bpm > 0) stringResource(R.string.music_bpm, live.bpm) else "—",
                     live.fps,
-                    formatDuration(live.remainingMs.toInt()),
+                    formatDuration(live.remainingMs.coerceAtLeast(0L).toInt()),
                 )
                 lastStop != null -> stringResource(
                     R.string.music_status_stopped, stringResource(lastStop!!.labelRes),
@@ -106,6 +113,7 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
             }
         }
         if (active && live.micBlocked) Caption(stringResource(R.string.music_mic_blocked))
+        if (active && live.thermalDimmed) Caption(stringResource(R.string.music_thermal_dimmed))
     }
 
     // ---------------------------------------------------------------- source
@@ -256,13 +264,24 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
     // ---------------------------------------------------------------- safety
     PixelCard {
         SectionTitle(stringResource(R.string.music_safety))
-        PixelSlider(
-            label = stringResource(R.string.music_max_brightness),
-            value = settings.maxBrightness,
-            range = MusicLimits.BRIGHTNESS_MIN..1f,
-            onChange = { v -> update { it.copy(maxBrightness = v) } },
-            format = { "${(it * 100).toInt()}%" },
-        )
+        if (settings.alwaysOn) {
+            PixelSlider(
+                label = stringResource(R.string.music_max_brightness),
+                value = settings.clampedAlwaysOnBrightness(),
+                range = MusicLimits.BRIGHTNESS_MIN..MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX,
+                onChange = { v -> update { it.copy(alwaysOnBrightness = v) } },
+                format = { "${(it * 100).toInt()}%" },
+            )
+            Caption(stringResource(R.string.music_always_on_brightness_note))
+        } else {
+            PixelSlider(
+                label = stringResource(R.string.music_max_brightness),
+                value = settings.maxBrightness,
+                range = MusicLimits.BRIGHTNESS_MIN..1f,
+                onChange = { v -> update { it.copy(maxBrightness = v) } },
+                format = { "${(it * 100).toInt()}%" },
+            )
+        }
         PixelSlider(
             label = stringResource(R.string.music_silence_stop),
             value = settings.silenceStopSec.toFloat(),
@@ -270,38 +289,63 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
             onChange = { v -> update { it.copy(silenceStopSec = v.toInt()) } },
             format = { "${it.toInt()} s" },
         )
-        var asking by remember { mutableStateOf(false) }
-        ToggleRow(stringResource(R.string.music_long_session), settings.longSession) { wanted ->
-            if (wanted) asking = true else update { it.copy(longSession = false) }
+        var askingAlwaysOn by remember { mutableStateOf(false) }
+        ToggleRow(stringResource(R.string.music_always_on), settings.alwaysOn) { wanted ->
+            if (wanted) askingAlwaysOn = true else update { it.copy(alwaysOn = false) }
         }
-        if (settings.longSession) {
-            PixelSlider(
-                label = stringResource(R.string.music_long_session_minutes),
-                value = settings.longSessionMinutes.toFloat(),
-                range = MusicLimits.LONG_SESSION_MIN_MIN.toFloat()..MusicLimits.LONG_SESSION_MAX_MIN.toFloat(),
-                onChange = { v -> update { it.copy(longSessionMinutes = v.toInt()) } },
-                format = { "${it.toInt()} min" },
+        if (settings.alwaysOn) {
+            Caption(stringResource(R.string.music_always_on_caption))
+        } else {
+            ToggleRow(stringResource(R.string.music_long_session), settings.longSession) { wanted ->
+                update { it.copy(longSession = wanted) }
+            }
+            if (settings.longSession) {
+                PixelSlider(
+                    label = stringResource(R.string.music_long_session_minutes),
+                    value = settings.longSessionMinutes.toFloat(),
+                    range = MusicLimits.LONG_SESSION_MIN_MIN.toFloat()..MusicLimits.LONG_SESSION_MAX_MIN.toFloat(),
+                    onChange = { v -> update { it.copy(longSessionMinutes = v.toInt()) } },
+                    format = { "${it.toInt()} min" },
+                )
+            }
+            Caption(
+                if (settings.longSession) {
+                    stringResource(R.string.music_session_long_caption, settings.longSessionMinutes)
+                } else {
+                    stringResource(R.string.music_session_short_caption)
+                }
             )
         }
-        Caption(
-            if (settings.longSession) {
-                stringResource(R.string.music_session_long_caption, settings.longSessionMinutes)
-            } else {
-                stringResource(R.string.music_session_short_caption)
-            }
-        )
-        if (asking) {
-            DoubleConfirm(
-                firstTitle = stringResource(R.string.music_long_warn1_title),
-                firstBody = stringResource(R.string.music_long_warn1_body),
-                secondTitle = stringResource(R.string.music_long_warn2_title),
-                secondBody = stringResource(R.string.music_long_warn2_body),
-                confirmLabel = stringResource(R.string.common_i_understand),
-                onConfirmed = {
-                    asking = false
-                    update { it.copy(longSession = true) }
+        if (askingAlwaysOn) {
+            AlertDialog(
+                onDismissRequest = { askingAlwaysOn = false },
+                shape = MaterialTheme.shapes.extraLarge,
+                title = { Text(stringResource(R.string.music_always_on_warn_title)) },
+                text = {
+                    Text(
+                        stringResource(R.string.music_always_on_warn_body),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 },
-                onCancelled = { asking = false },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            askingAlwaysOn = false
+                            update {
+                                it.copy(
+                                    alwaysOn = true,
+                                    alwaysOnBrightness = minOf(it.alwaysOnBrightness, it.maxBrightness)
+                                        .coerceIn(MusicLimits.BRIGHTNESS_MIN, MusicLimits.ALWAYS_ON_BRIGHTNESS_MAX),
+                                )
+                            }
+                        },
+                    ) { ButtonLabel(stringResource(R.string.music_always_on_warn_confirm)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { askingAlwaysOn = false }) {
+                        ButtonLabel(stringResource(R.string.common_cancel))
+                    }
+                },
             )
         }
     }
@@ -321,7 +365,7 @@ private fun MusicRing(active: Boolean, live: MusicLive, settings: MusicSettings)
         }
     }
     val frame: List<Int> = if (active) {
-        val cap = settings.clampedBrightness().toDouble()
+        val cap = settings.effectiveBrightness(if (live.thermalDimmed) 0.5f else 1f).toDouble()
         live.frame.map { Renderer.scale(it, cap) }
     } else {
         preview.frame(t, settings).toList()
