@@ -212,4 +212,56 @@ class MusicSettingsTest {
             assertTrue("$style never lit in the demo", lit)
         }
     }
+
+    @Test
+    fun `launch activity trampoline is skipped when already in an activity with mic permission`() {
+        assertFalse(
+            needsMusicLaunchActivity(
+                fromActivity = true,
+                hasRecordAudioPermission = true,
+                requestProjection = false,
+                settings = MusicSettings(source = MusicSource.MIC),
+            )
+        )
+        assertFalse(
+            needsMusicLaunchActivity(
+                fromActivity = true,
+                hasRecordAudioPermission = true,
+                requestProjection = false,
+                settings = MusicSettings(source = MusicSource.PHONE, preferPlaybackCapture = false),
+            )
+        )
+        assertTrue(
+            needsMusicLaunchActivity(
+                fromActivity = false,
+                hasRecordAudioPermission = true,
+                requestProjection = false,
+                settings = MusicSettings(source = MusicSource.MIC),
+            )
+        )
+        assertTrue(
+            needsMusicLaunchActivity(
+                fromActivity = true,
+                hasRecordAudioPermission = false,
+                requestProjection = false,
+                settings = MusicSettings(source = MusicSource.MIC),
+            )
+        )
+        assertTrue(
+            needsMusicLaunchActivity(
+                fromActivity = true,
+                hasRecordAudioPermission = true,
+                requestProjection = true,
+                settings = MusicSettings(source = MusicSource.PHONE),
+            )
+        )
+        assertTrue(
+            needsMusicLaunchActivity(
+                fromActivity = true,
+                hasRecordAudioPermission = true,
+                requestProjection = false,
+                settings = MusicSettings(source = MusicSource.PHONE, preferPlaybackCapture = true),
+            )
+        )
+    }
 }

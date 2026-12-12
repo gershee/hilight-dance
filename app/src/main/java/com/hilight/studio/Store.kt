@@ -1430,9 +1430,20 @@ class Store private constructor(private val app: Context) {
      * microphone foreground service.
      */
     fun requestMusicStart(ctx: Context, requestProjection: Boolean = false) {
+        val fromActivity = ctx is android.app.Activity
+        val hasMic = ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!needsMusicLaunchActivity(fromActivity, hasMic, requestProjection, _music.value)) {
+            if (!MusicService.start(ctx)) {
+                android.widget.Toast.makeText(
+                    ctx, R.string.music_start_failed, android.widget.Toast.LENGTH_LONG,
+                ).show()
+            }
+            return
+        }
         val intent = Intent(ctx, MusicLaunchActivity::class.java)
             .putExtra(MusicLaunchActivity.EXTRA_REQUEST_PROJECTION, requestProjection)
-        if (ctx !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (!fromActivity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ctx.startActivity(intent)
     }
 

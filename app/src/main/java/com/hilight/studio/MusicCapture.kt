@@ -25,6 +25,7 @@ internal interface MusicCapture {
     val analyzer: MusicAnalyzer
     fun start(): Boolean
     fun stop()
+    fun pollMaintenance() = Unit
     /** Elapsed-realtime of the last buffer that carried any signal at all (not exact zeros). */
     val lastSignalMs: Long
     val startedMs: Long
@@ -187,8 +188,10 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
     override val feed = MusicFeed.VISUALIZER
     override val analyzer = MusicAnalyzer(PcmCapture.SAMPLE_RATE)
     private val audio: AudioManager? = ctx.getSystemService(AudioManager::class.java)
+    private val visLock = Any()
     private var visualizer: Visualizer? = null
     @Volatile private var currentScalingMode = Visualizer.SCALING_MODE_NORMALIZED
+    @Volatile private var pendingNormalizedSwitch = false
     private var quietSinceMs = 0L
     @Volatile override var lastSignalMs = 0L
         private set
@@ -221,6 +224,7 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
                 runCatching { v.scalingMode }.getOrDefault(Visualizer.SCALING_MODE_NORMALIZED)
             }
             quietSinceMs = 0L
+            pendingNormalizedSwitch = false
             val rateMilliHz = Visualizer.getMaxCaptureRate()
             val stepMs = (1_000_000L / rateMilliHz.coerceAtLeast(1)).coerceIn(10L, 200L)
             val status = v.setDataCaptureListener(
@@ -237,6 +241,8 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
                             if (a > maxAbs) maxAbs = a
                         }
                         if (maxAbs >= 1) lastSignalMs = now
+                        // Never mutate Visualizer state synchronously on the AudioEffect callback
+                        // thread; defer scaling-mode changes to the service loop via pollMaintenance().
                         if (currentScalingMode == Visualizer.SCALING_MODE_AS_PLAYED &&
                             audio?.isMusicActive == true &&
                             maxAbs <= 1
@@ -244,26 +250,8 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
                             if (quietSinceMs == 0L) {
                                 quietSinceMs = now
                             } else if (now - quietSinceMs > AS_PLAYED_QUIET_MS) {
-                                val target = vis ?: v
-                                val switched = runCatching {
-                                    check(target.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED) == Visualizer.SUCCESS)
-                                    true
-                                }.recoverCatching {
-                                    target.enabled = false
-                                    try {
-                                        target.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED) == Visualizer.SUCCESS
-                                    } finally {
-                                        runCatching { target.enabled = true }
-                                    }
-                                }.onFailure {
-                                    Log.w(TAG, "visualizer: failed to switch to SCALING_MODE_NORMALIZED", it)
-                                }.getOrDefault(false)
-                                currentScalingMode = Visualizer.SCALING_MODE_NORMALIZED
+                                pendingNormalizedSwitch = true
                                 quietSinceMs = 0L
-                                Log.i(
-                                    TAG,
-                                    "visualizer: AS_PLAYED quiet while media plays; switched to SCALING_MODE_NORMALIZED (ok=$switched)",
-                                )
                             }
                         } else {
                             quietSinceMs = 0L
@@ -294,12 +282,43 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
         }
     }
 
+    override fun pollMaintenance() {
+        if (!pendingNormalizedSwitch) return
+        synchronized(visLock) {
+            if (!pendingNormalizedSwitch) return
+            pendingNormalizedSwitch = false
+            val target = visualizer ?: return
+            if (currentScalingMode != Visualizer.SCALING_MODE_AS_PLAYED) return
+            val switched = runCatching {
+                check(target.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED) == Visualizer.SUCCESS)
+                true
+            }.recoverCatching {
+                target.enabled = false
+                try {
+                    target.setScalingMode(Visualizer.SCALING_MODE_NORMALIZED) == Visualizer.SUCCESS
+                } finally {
+                    runCatching { target.enabled = true }
+                }
+            }.onFailure {
+                Log.w(TAG, "visualizer: failed to switch to SCALING_MODE_NORMALIZED", it)
+            }.getOrDefault(false)
+            currentScalingMode = Visualizer.SCALING_MODE_NORMALIZED
+            Log.i(
+                TAG,
+                "visualizer: AS_PLAYED quiet while media plays; switched to SCALING_MODE_NORMALIZED (ok=$switched)",
+            )
+        }
+    }
+
     override fun stop() {
-        val v = visualizer ?: return
-        visualizer = null
-        quietSinceMs = 0L
-        runCatching { v.enabled = false }
-        runCatching { v.release() }
+        synchronized(visLock) {
+            pendingNormalizedSwitch = false
+            quietSinceMs = 0L
+            val v = visualizer ?: return
+            visualizer = null
+            runCatching { v.enabled = false }
+            runCatching { v.release() }
+        }
     }
 
     companion object {

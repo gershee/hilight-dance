@@ -2,6 +2,7 @@ package com.hilight.studio
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.util.Log
@@ -39,7 +40,7 @@ class MusicLaunchActivity : ComponentActivity() {
                 Log.i(TAG, "screen-capture consent declined; using the Visualizer")
                 MusicService.start(this)
             }
-            finish()
+            finishSilently()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -58,18 +59,29 @@ class MusicLaunchActivity : ComponentActivity() {
             (settings.source != MusicSource.MIC && settings.preferPlaybackCapture)
         if (wantProjection) {
             val mpm = getSystemService(MediaProjectionManager::class.java)
-            runCatching { askProjection.launch(mpm.createScreenCaptureIntent()) }
+            // Default to full-display capture rather than single-app sharing so playback capture
+            // does not tear down when the user switches away from the music player.
+            runCatching {
+                askProjection.launch(
+                    mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                )
+            }
                 .onFailure {
                     Log.w(TAG, "could not ask for screen-capture consent", it)
                     MusicService.start(this)
-                    finish()
+                    finishSilently()
                 }
         } else {
             if (!MusicService.start(this)) {
                 Toast.makeText(this, R.string.music_start_failed, Toast.LENGTH_LONG).show()
             }
-            finish()
+            finishSilently()
         }
+    }
+
+    private fun finishSilently() {
+        finish()
+        runCatching { overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0) }
     }
 
     companion object {

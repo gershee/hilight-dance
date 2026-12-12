@@ -263,7 +263,7 @@ class NotificationTrigger : NotificationListenerService() {
 
     private fun isOwnStatusNotification(sbn: StatusBarNotification): Boolean =
         sbn.packageName == packageName && sbn.notification.channelId in
-            setOf("fg_watch", SHIZUKU_RECOVERY_CHANNEL)
+            setOf("fg_watch", SHIZUKU_RECOVERY_CHANNEL, "music", "music_resume", "music_thermal")
 
     private fun updateIncomingCall(sbn: StatusBarNotification) {
         if (store.deviceSignals.settings.value.callsEnabled && incoming(sbn)) {

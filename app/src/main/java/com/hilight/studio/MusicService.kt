@@ -65,6 +65,7 @@ class MusicService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             store.stopMusic(MusicStopReason.USER)
+            stopSelf()
             return START_NOT_STICKY
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -99,6 +100,16 @@ class MusicService : Service() {
                     override fun onStop() {
                         Log.i(TAG, "media projection stopped by the system or user")
                         projection = null
+                        configuredSource = null
+                        runCatching {
+                            startForeground(
+                                NOTIFICATION_ID,
+                                notification(),
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                            )
+                        }.onFailure {
+                            Log.w(TAG, "could not drop mediaProjection foreground service type", it)
+                        }
                     }
                 }, main)
                 projection = p
@@ -205,6 +216,7 @@ class MusicService : Service() {
                     frameStart - maxOf(micInput.lastSignalMs, micInput.startedMs) > MIC_ZERO_MS
 
                 listOfNotNull(mic, phone).forEach {
+                    it.pollMaintenance()
                     it.analyzer.setSensitivity(settings.sensitivity.toDouble())
                     it.analyzer.setSmoothing(settings.smoothing.toDouble())
                 }

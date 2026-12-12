@@ -299,3 +299,16 @@ data class MusicLive(
     /** Thermal guard reduced brightness to 50% of the cap due to MODERATE thermal status. */
     val thermalDimmed: Boolean = false,
 )
+
+/**
+ * Whether starting Music Mode needs the invisible [MusicLaunchActivity] trampoline (e.g. from the
+ * Quick Settings tile, when RECORD_AUDIO is not yet granted, or when MediaProjection consent is
+ * needed). Skipping it from a visible Activity avoids an unnecessary window-focus transition.
+ */
+internal fun needsMusicLaunchActivity(
+    fromActivity: Boolean,
+    hasRecordAudioPermission: Boolean,
+    requestProjection: Boolean,
+    settings: MusicSettings,
+): Boolean = !fromActivity || !hasRecordAudioPermission || requestProjection ||
+    (settings.source != MusicSource.MIC && settings.preferPlaybackCapture)

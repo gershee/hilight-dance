@@ -229,6 +229,51 @@ Logs: `adb logcat -s HiLightMusic HiLightCore HiLightStore`. The service logs a 
   curves only; if it switches too often/rarely on real songs they are constants at the top of
   `MusicShuffle.java`. Style switches are hard cuts (state of the old style is reset, no fade).
 
+## Spotify / phone-audio capture investigation (1.0.19-dance.5)
+
+Audited every audio, media-session, notification, and foreground-service path to explain why
+Spotify could pause or stop when leaving focus:
+
+1. **Audio focus — clean (zero requests):** Neither `app` nor `core` calls
+   `AudioManager.requestAudioFocus` or `abandonAudioFocusRequest`. HiLight Dance only queries
+   `AudioManager.isMusicActive` and `PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED`.
+2. **MediaSession / transport controls — clean (read-only):** `MusicMedia` reads
+   `MediaSessionManager.getActiveSessions` and registers `MediaController.Callback` only for
+   `metadata` / `playbackState` / `sessionDestroyed`. It never reads `transportControls`, never
+   calls `pause()`/`stop()`, and never dispatches media-key events.
+3. **NotificationListener — clean:** `NotificationTrigger` ignores all ongoing notifications
+   (`if (info.isOngoing) return`, which covers Spotify's playback notification) and never cancels
+   or modifies another app's notifications. (We also added `"music"`, `"music_resume"`, and
+   `"music_thermal"` to `isOwnStatusNotification` so HiLight's own Music Mode notifications never
+   trip catch-all rules.)
+4. **Hazards found and fixed in capture & lifecycle:**
+   - **`Visualizer(0)` native callback mutation (`MusicCapture.kt`):** `VisualizerCapture`
+     previously called `setScalingMode(...)` and toggled `target.enabled = false / true`
+     synchronously inside `OnDataCaptureListener.onFftDataCapture` (the native AudioEffect
+     callback thread on global output mix session 0). Mutating an active session-0 Visualizer
+     from its own callback thread risks audio-pipeline stalls or glitches in `audioserver`. Fixed
+     by setting a volatile flag inside `onFftDataCapture` and applying the switch off-thread on
+     the `MusicService` loop via `pollMaintenance()`.
+   - **`MediaProjection` single-app default (`MusicLaunchActivity.kt`):** `createScreenCaptureIntent()`
+     had no `MediaProjectionConfig`, which on Android 14–17 defaults the consent sheet to sharing a
+     single app rather than the entire screen. Switching away from Spotify under single-app
+     projection tears down or pauses the projection. Fixed by passing
+     `MediaProjectionConfig.createConfigForDefaultDisplay()`.
+   - **`MediaProjection.Callback.onStop()` cleanup (`MusicService.kt`):** Previously `onStop()` only
+     cleared `projection = null`, leaving the dead `AudioPlaybackCapture` `AudioRecord` open and
+     retaining `FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION`. Fixed by also resetting
+     `configuredSource = null` (so the loop stops the dead capture and falls back to `Visualizer`)
+     and downgrading `startForeground` to `FOREGROUND_SERVICE_TYPE_MICROPHONE`.
+   - **Unnecessary translucent-activity launch (`Store.kt` / `MusicLaunchActivity.kt`):** Tapping
+     the in-app Music toggle always launched `MusicLaunchActivity` (with `taskAffinity=""`),
+     causing a transient window-focus change even when `RECORD_AUDIO` was already granted and no
+     projection consent was needed. Fixed by starting `MusicService` directly from a visible
+     `Activity` when no permission/consent dialog is required.
+5. **External platform note (cannot be bypassed by an unprivileged app):** Attaching
+   `Visualizer(0)` to the global output mix disables hardware DSP audio offload while active, and
+   Android/Spotify battery optimization ("Restricted" background usage on Spotify) can still pause
+   Spotify independently when it leaves foreground.
+
 ## Build
 
 JDK 21 + Android SDK platform 37.0 / build-tools 36.1.0 (local toolchain used:
