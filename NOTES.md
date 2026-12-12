@@ -1,7 +1,7 @@
 # HiLight Dance — Music Mode fork of HiLight Studio
 
 Fork of DhananjayBhosale/hilight-studio (MIT) at upstream `d9cf449` (1.0.19-rc.1).
-Branch `music-mode`. Version `1.0.19-dance.3` (versionCode 24). App label "HiLight Dance".
+Branch `music-mode`. Version `1.0.19-dance.5` (versionCode 26). App label "HiLight Dance".
 All Music Mode code is new and written for this fork; nothing was copied from the GPL-3.0
 projects (HilightLink, hilight-plus).
 
@@ -59,14 +59,18 @@ Music Mode drives the Pixel 11 Pro back ring (8 RGB LEDs) from audio:
   in a live stream release the session the same way upstream pulse/blink troughs do. Leaving
   music without a new arm closes the window so the normal look cannot inherit it.
 - **Quick Settings tile** "Music" (separate from the upstream HiLight tile).
-- **Safety**: default session cap 5 min under the normal duty guard (50 % of 10 min). Explicit
-  two-step opt-in "Long music session": 10–60 min (default 30), renderer duty relaxed to 90 %
-  with the sustained-light taper still on; the opt-in is never restored after an app restart.
-  Global brightness cap (default 70 %, floor 5 % enforced by the renderer). Auto-stop after
-  N s of silence (default 20 s), after 15 s with no renderer accepting frames, at the session
-  cap, when the master switch goes off, or when the service dies. Photosensitivity note on
-  Pulse and Burst. Quiet hours / Battery Saver / low-battery still hold music dark;
-  screen-off-only and face-down-only do not (music is a deliberate foreground action).
+- **Safety (updated in 1.0.19-dance.5)**: new installs default to **Long music session (60 min)**
+  under the 90 % duty guard with sustained-light taper. An explicit **Always on (no time limit)**
+  opt-in (single confirmation warning) removes the timer while capping brightness at 40 %
+  (user-adjustable down to 10 %, floor 5 % enforced by `Engine.java`) and keeping silence auto-stop,
+  duty/stale-frame guards, and a `PowerManager` thermal guard (`THERMAL_STATUS_MODERATE` -> dims
+  to 50 % of cap; `THERMAL_STATUS_SEVERE`+ -> stops Music Mode with a clear notification).
+- **Shizuku disconnect resilience & diagnostics (1.0.19-dance.5)**: every Shizuku/binder call is
+  guarded against `DeadObjectException` / `RemoteException` / `IllegalStateException` / `SecurityException`;
+  manager binder death releases LEDs off the main thread, cleanly stops active Music Mode, and
+  degrades UI to "Shizuku stopped — tap to reconnect". `MusicService` and `ForegroundWatcher` guard
+  service callbacks and `onTimeout`. **Setup → Testing and diagnostics → Copy debug log** copies
+  the last 300 lines of `AppLog` (music, thermal, and Shizuku events; no personal data).
 - **Privacy rule gate**: every state document carries `selfPackage`; the renderer drops this
   app's own mic/camera app-op activity before privacy rules see it, so Music Mode never trips
   a "microphone in use" rule.
