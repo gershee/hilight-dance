@@ -12,7 +12,6 @@ import android.media.MediaRecorder
 import android.media.audiofx.Visualizer
 import android.media.projection.MediaProjection
 import android.os.SystemClock
-import android.util.Log
 import com.hilight.core.MusicAnalyzer
 import kotlin.math.abs
 
@@ -58,23 +57,23 @@ internal class PcmCapture private constructor(
         val r = try {
             build()
         } catch (t: Throwable) {
-            Log.w(TAG, "$feed: AudioRecord build failed", t)
+            AppLog.w(TAG, "$feed: AudioRecord build failed", t)
             null
         } ?: return false
         if (r.state != AudioRecord.STATE_INITIALIZED) {
-            Log.w(TAG, "$feed: AudioRecord not initialised (state ${r.state})")
+            AppLog.w(TAG, "$feed: AudioRecord not initialised (state ${r.state})")
             r.release()
             return false
         }
         try {
             r.startRecording()
         } catch (t: Throwable) {
-            Log.w(TAG, "$feed: startRecording failed", t)
+            AppLog.w(TAG, "$feed: startRecording failed", t)
             r.release()
             return false
         }
         if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-            Log.w(TAG, "$feed: not recording after start (another app may hold the input)")
+            AppLog.w(TAG, "$feed: not recording after start (another app may hold the input)")
             r.release()
             return false
         }
@@ -83,7 +82,7 @@ internal class PcmCapture private constructor(
         startedMs = SystemClock.elapsedRealtime()
         lastSignalMs = 0L
         thread = Thread({ readLoop(r) }, "hilight-$feed").also { it.start() }
-        Log.i(TAG, "$feed: capturing at ${r.sampleRate} Hz")
+        AppLog.i(TAG, "$feed: capturing at ${r.sampleRate} Hz")
         return true
     }
 
@@ -93,12 +92,12 @@ internal class PcmCapture private constructor(
             val n = try {
                 r.read(buf, 0, buf.size)
             } catch (t: Throwable) {
-                Log.w(TAG, "$feed: read failed", t)
+                AppLog.w(TAG, "$feed: read failed", t)
                 -1
             }
             if (n < 0) {
                 // ERROR_DEAD_OBJECT etc.: the input is gone; the service notices via lastSignalMs.
-                Log.w(TAG, "$feed: read returned $n, stopping this input")
+                AppLog.w(TAG, "$feed: read returned $n, stopping this input")
                 break
             }
             if (n == 0) continue
@@ -215,11 +214,11 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
                 if (rc == Visualizer.SUCCESS) {
                     Visualizer.SCALING_MODE_AS_PLAYED
                 } else {
-                    Log.w(TAG, "visualizer: SCALING_MODE_AS_PLAYED returned $rc; keeping default")
+                    AppLog.w(TAG, "visualizer: SCALING_MODE_AS_PLAYED returned $rc; keeping default")
                     v.scalingMode
                 }
             }.onFailure {
-                Log.w(TAG, "visualizer: SCALING_MODE_AS_PLAYED unsupported; keeping default", it)
+                AppLog.w(TAG, "visualizer: SCALING_MODE_AS_PLAYED unsupported; keeping default", it)
             }.getOrElse {
                 runCatching { v.scalingMode }.getOrDefault(Visualizer.SCALING_MODE_NORMALIZED)
             }
@@ -262,7 +261,7 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
                 rateMilliHz, false, true,
             )
             if (status != Visualizer.SUCCESS) {
-                Log.w(TAG, "visualizer: setDataCaptureListener returned $status")
+                AppLog.w(TAG, "visualizer: setDataCaptureListener returned $status")
                 v.release()
                 return false
             }
@@ -270,14 +269,14 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
             visualizer = v
             startedMs = SystemClock.elapsedRealtime()
             lastSignalMs = 0L
-            Log.i(
+            AppLog.i(
                 TAG,
                 "visualizer: session 0, capture ${v.captureSize}, ${rateMilliHz / 1000.0} Hz, scalingMode=$currentScalingMode",
             )
             true
         } catch (t: Throwable) {
             // RuntimeException / UnsupportedOperationException when the output mix is not allowed.
-            Log.w(TAG, "visualizer: unavailable on session 0", t)
+            AppLog.w(TAG, "visualizer: unavailable on session 0", t)
             false
         }
     }
@@ -300,10 +299,10 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
                     runCatching { target.enabled = true }
                 }
             }.onFailure {
-                Log.w(TAG, "visualizer: failed to switch to SCALING_MODE_NORMALIZED", it)
+                AppLog.w(TAG, "visualizer: failed to switch to SCALING_MODE_NORMALIZED", it)
             }.getOrDefault(false)
             currentScalingMode = Visualizer.SCALING_MODE_NORMALIZED
-            Log.i(
+            AppLog.i(
                 TAG,
                 "visualizer: AS_PLAYED quiet while media plays; switched to SCALING_MODE_NORMALIZED (ok=$switched)",
             )

@@ -5,7 +5,6 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
-import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,11 +32,11 @@ class MusicLaunchActivity : ComponentActivity() {
     private val askProjection =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == RESULT_OK && result.data != null) {
-                Log.i(TAG, "screen-capture consent granted for phone audio")
+                AppLog.i(TAG, "screen-capture consent granted for phone audio")
                 MusicService.start(this, result.resultCode, result.data)
             } else {
                 // Declined: phone audio falls back to the Visualizer (and the mic, for Both).
-                Log.i(TAG, "screen-capture consent declined; using the Visualizer")
+                AppLog.i(TAG, "screen-capture consent declined; using the Visualizer")
                 MusicService.start(this)
             }
             finishSilently()
@@ -67,7 +66,7 @@ class MusicLaunchActivity : ComponentActivity() {
                 )
             }
                 .onFailure {
-                    Log.w(TAG, "could not ask for screen-capture consent", it)
+                    AppLog.w(TAG, "could not ask for screen-capture consent", it)
                     MusicService.start(this)
                     finishSilently()
                 }

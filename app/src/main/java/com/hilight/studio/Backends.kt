@@ -9,7 +9,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.RemoteException
-import android.util.Log
 import androidx.annotation.StringRes
 import com.hilight.core.IHiLightService
 import com.hilight.core.RendererContract
@@ -451,7 +450,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         awaitingCompatibilityDisconnect = false
         _state.value = State.FAILED
         (service ?: incompatibleService)?.let { requestDirectDestroy(it) }
-        Log.w(
+        AppLog.w(
             TAG,
             "user service did not disconnect before timeout; direct destroy requested and " +
                 "fallback remains blocked",
@@ -517,7 +516,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             peekAwaitingCallback = false
 
             val candidate = shizukuSafeCall(
-                onFailure = { Log.w(TAG, "asInterface failed", it) },
+                onFailure = { AppLog.w(TAG, "asInterface failed", it) },
             ) { IHiLightService.Stub.asInterface(binder) }
             if (candidate == null) {
                 lastErrorRes = R.string.shizuku_error_dead_binder
@@ -531,21 +530,21 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             if (releaseTerminationBinder != null) {
                 if (releaseTerminationBinder == binder) return
                 _state.value = State.FAILED
-                Log.w(TAG, "renderer connected while prior service exit was unresolved")
+                AppLog.w(TAG, "renderer connected while prior service exit was unresolved")
                 quarantineUnexpectedCandidate(candidate)
                 return
             }
             service?.let { current ->
                 if (current.binderSafe() == binder) return
                 _state.value = State.FAILED
-                Log.w(TAG, "second renderer connected while current renderer still owns output")
+                AppLog.w(TAG, "second renderer connected while current renderer still owns output")
                 quarantineUnexpectedCandidate(candidate)
                 return
             }
             incompatibleService?.let { fenced ->
                 if (fenced.binderSafe() == binder) return
                 _state.value = State.FAILED
-                Log.w(TAG, "new user service arrived before fenced binder died")
+                AppLog.w(TAG, "new user service arrived before fenced binder died")
                 quarantineUnexpectedCandidate(candidate)
                 return
             }
@@ -603,7 +602,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             val rendererBuild = rendererStatus.optInt("rendererVersionCode", -1)
             val rendererName = rendererStatus.optString("rendererVersionName", "")
             val buildLabel = if (rendererBuild >= 0) "$rendererName ($rendererBuild)" else "unknown"
-            Log.i(
+            AppLog.i(
                 TAG,
                 "user service connected, ${runCatching { service?.ledCount() }.getOrNull()} LEDs, " +
                     "renderer build=$buildLabel, app build=${BuildConfig.VERSION_NAME} " +
@@ -618,7 +617,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             // Shizuku does not include the disconnected binder in this callback. It is useful only
             // as an advisory signal; exact process-death authority comes from each binder's own
             // DeathRecipient, otherwise renderer B could accidentally release renderer A's fence.
-            Log.d(TAG, "user-service connection reported disconnect; awaiting exact binder death")
+            AppLog.d(TAG, "user-service connection reported disconnect; awaiting exact binder death")
         }
     }
 
@@ -629,31 +628,31 @@ class ShizukuBackend(private val ctx: Context) : Backend {
                     if (grantResult == PackageManager.PERMISSION_GRANTED) bind() else {
                         _state.value = State.NEEDS_PERMISSION
                     }
-                }.onFailure { Log.w(TAG, "permission listener failed", it) }
+                }.onFailure { AppLog.w(TAG, "permission listener failed", it) }
             }
         }
 
     init {
         runCatching { Shizuku.addRequestPermissionResultListener(permissionListener) }
-            .onFailure { Log.w(TAG, "addRequestPermissionResultListener failed", it) }
+            .onFailure { AppLog.w(TAG, "addRequestPermissionResultListener failed", it) }
         runCatching {
             Shizuku.addBinderReceivedListenerSticky {
                 main.post {
                     runCatching { refresh() }
-                        .onFailure { Log.w(TAG, "binder received refresh failed", it) }
+                        .onFailure { AppLog.w(TAG, "binder received refresh failed", it) }
                 }
             }
-        }.onFailure { Log.w(TAG, "addBinderReceivedListenerSticky failed", it) }
+        }.onFailure { AppLog.w(TAG, "addBinderReceivedListenerSticky failed", it) }
         runCatching {
             Shizuku.addBinderDeadListener {
                 main.post {
                     runCatching { handleManagerBinderDeath() }
-                        .onFailure { Log.w(TAG, "binder dead handler failed", it) }
+                        .onFailure { AppLog.w(TAG, "binder dead handler failed", it) }
                 }
             }
-        }.onFailure { Log.w(TAG, "addBinderDeadListener failed", it) }
+        }.onFailure { AppLog.w(TAG, "addBinderDeadListener failed", it) }
         runCatching { refresh() }
-            .onFailure { Log.w(TAG, "initial Shizuku refresh failed", it) }
+            .onFailure { AppLog.w(TAG, "initial Shizuku refresh failed", it) }
     }
 
     private fun IHiLightService?.binderSafe(): IBinder? =
@@ -735,7 +734,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
      * refresh. No ownership fence either: nothing was bound, so nothing can be left running.
      */
     private fun markNotAttached() {
-        Log.w(TAG, "Shizuku is running but rejected this app's binder calls")
+        AppLog.w(TAG, "Shizuku is running but rejected this app's binder calls")
         lastError = null
         lastErrorRes = R.string.shizuku_error_not_attached
         _state.value = State.FAILED
@@ -876,7 +875,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         _state.value = State.FAILED
         lastError = reason
         lastErrorRes = null
-        Log.w(TAG, "$reason; fallback remains blocked")
+        AppLog.w(TAG, "$reason; fallback remains blocked")
         onAvailabilityChanged?.invoke()
     }
 
@@ -919,7 +918,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         } catch (t: Throwable) {
             // Without a binder-specific death signal the route must remain fenced; a generic
             // ServiceConnection disconnect cannot identify this process.
-            Log.e(TAG, "could not track exact user-service binder death", t)
+            AppLog.e(TAG, "could not track exact user-service binder death", t)
             binderDeathRecipients.remove(binder)
             binderGenerations.remove(binder)
             confirmedDeadBinders.remove(binder)
@@ -947,7 +946,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         onAvailabilityChanged?.invoke()
         Thread({
             runCatching { candidate.destroy() }.onFailure {
-                Log.w(TAG, "untrackable user-service direct destroy failed", it)
+                AppLog.w(TAG, "untrackable user-service direct destroy failed", it)
             }
         }, "hilight-shizuku-untrackable-destroy").apply { isDaemon = true }.start()
     }
@@ -1063,7 +1062,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         if (rebindAfterCompatibilityDisconnect) compatibilityRebindAttempted = true
         awaitingCompatibilityDisconnect = true
         _state.value = State.CONNECTING
-        Log.w(TAG, "$reason; sending safe idle and removing exact old user service")
+        AppLog.w(TAG, "$reason; sending safe idle and removing exact old user service")
         pushSafeIdleTo(candidate, status)
         // Fence every other transport before asking Shizuku to remove the rejected daemon.
         onAvailabilityChanged?.invoke()
@@ -1146,7 +1145,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             main.removeCallbacks(compatibilityRemovalTimeout)
             main.postDelayed(compatibilityRemovalTimeout, REMOVE_CONFIRM_TIMEOUT_MS)
             runCatching { Shizuku.unbindUserService(args, connection, true) }.onFailure {
-                Log.w(TAG, "could not cancel unresolved user-service startup", it)
+                AppLog.w(TAG, "could not cancel unresolved user-service startup", it)
             }
             return
         }
@@ -1167,7 +1166,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         val idle = buildSafeIdleJson(status)
         pending = idle
         runCatching { candidate.setState(idle) }.onFailure {
-            Log.w(TAG, "best-effort safe idle push failed", it)
+            AppLog.w(TAG, "best-effort safe idle push failed", it)
         }
     }
 
@@ -1178,7 +1177,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         if (managerAvailable) {
             val result = runCatching { Shizuku.unbindUserService(args, connection, true) }
             if (result.isSuccess) return
-            Log.w(TAG, "removeUserService failed; trying direct binder destroy", result.exceptionOrNull())
+            AppLog.w(TAG, "removeUserService failed; trying direct binder destroy", result.exceptionOrNull())
         }
         requestDirectDestroy(candidate)
     }
@@ -1192,7 +1191,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         directDestroyAttempts[binder] = attempts + 1
         Thread({
             val result = runCatching { candidate.destroy() }.onFailure {
-                Log.w(TAG, "direct destroy failed; waiting for exact service-binder death", it)
+                AppLog.w(TAG, "direct destroy failed; waiting for exact service-binder death", it)
             }
             main.post {
                 directDestroyBinders.remove(binder)
@@ -1202,7 +1201,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
                     MAX_DIRECT_DESTROY_ATTEMPTS
                 ) {
                     if (result.isFailure) {
-                        Log.w(TAG, "retrying direct user-service destroy after transient failure")
+                        AppLog.w(TAG, "retrying direct user-service destroy after transient failure")
                     }
                     main.postDelayed(
                         { requestDirectDestroy(candidate) },
@@ -1256,7 +1255,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             rebindAfterCompatibilityDisconnect = false
             _unresolvedIncompatibleRenderer.value = true
             _state.value = State.FAILED
-            Log.w(TAG, "Shizuku manager died; retaining and directly destroying service binder")
+            AppLog.w(TAG, "Shizuku manager died; retaining and directly destroying service binder")
             val idle = buildSafeIdleJson(snapshot)
             pending = idle
             onAvailabilityChanged?.invoke()
@@ -1265,7 +1264,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             // Release LEDs and destroy the user-service off the main thread so a dying binder never stalls UI.
             Thread({
                 runCatching { candidate.setState(idle) }.onFailure {
-                    Log.w(TAG, "best-effort safe idle push on manager death failed", it)
+                    AppLog.w(TAG, "best-effort safe idle push on manager death failed", it)
                 }
                 main.post { runCatching { requestDirectDestroy(candidate) } }
             }, "hilight-shizuku-death-release").apply { isDaemon = true }.start()
@@ -1547,7 +1546,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         releaseTerminationCallback = null
         releaseTerminationWaiters.clear()
         _state.value = State.FAILED
-        Log.w(TAG, reason)
+        AppLog.w(TAG, reason)
         (service ?: incompatibleService)?.let { requestDirectDestroy(it) }
         callbacks.forEach { it(false) }
     }
@@ -1571,7 +1570,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
                 o.optBoolean("privacyOutputEnabled", true).not()
         } == true
         if (!safe) {
-            Log.e(TAG, "refusing non-idle state for incompatible renderer")
+            AppLog.e(TAG, "refusing non-idle state for incompatible renderer")
             return
         }
         pending = json
@@ -1579,7 +1578,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             _unresolvedIncompatibleRenderer.value
         } ?: return
         runCatching { rejected.setState(json) }.onFailure {
-            Log.w(TAG, "best-effort idle push to incompatible renderer failed", it)
+            AppLog.w(TAG, "best-effort idle push to incompatible renderer failed", it)
         }
     }
 
@@ -1599,7 +1598,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             s.pushMusicFrame(colors)
             true
         } catch (t: Throwable) {
-            Log.w(TAG, "pushMusicFrame failed", t)
+            AppLog.w(TAG, "pushMusicFrame failed", t)
             if (isShizukuDisconnectError(t)) {
                 main.post {
                     runCatching {
@@ -1631,7 +1630,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         pending = json
         val s = service ?: return
         runCatching { s.setState(json) }.onFailure { t ->
-            Log.w(TAG, "setState failed", t)
+            AppLog.w(TAG, "setState failed", t)
             if (!binderPresent()) {
                 handleManagerBinderDeath()
                 return
@@ -1684,7 +1683,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         val cached = if (s === service) {
             lastCompleteStatus.takeIf { lastCompleteStatusBinder == binder }
         } else incompatibleStatus
-        Log.w(TAG, "Renderer status read timed out")
+        AppLog.w(TAG, "Renderer status read timed out")
         return cached?.let { helperStatusFromJson(it, binderAlive).copy(identityResolved = false) }
             ?: HelperStatus(alive = binderAlive, identityResolved = false, owner = "shizuku")
     }

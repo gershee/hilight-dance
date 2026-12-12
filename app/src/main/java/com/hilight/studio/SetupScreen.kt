@@ -672,6 +672,20 @@ fun SetupScreen(store: Store) {
             ) {
                 ButtonLabel(stringResource(R.string.setup_led_diagnostics_copy))
             }
+            Caption(stringResource(R.string.setup_debug_log_body))
+            FilledTonalButton(
+                onClick = {
+                    val payload = AppLog.dump(
+                        appVersionName = BuildConfig.VERSION_NAME,
+                        appVersionCode = BuildConfig.VERSION_CODE,
+                        sdkInt = Build.VERSION.SDK_INT,
+                        deviceModel = Build.MODEL,
+                    )
+                    copy(ctx, payload, R.string.setup_debug_log_copied)
+                },
+            ) {
+                ButtonLabel(stringResource(R.string.setup_debug_log_copy))
+            }
             Caption(stringResource(R.string.setup_led_cleanup_retry_body))
             if (!status.alive || status.rendererStale) {
                 Caption(stringResource(R.string.setup_led_cleanup_renderer_unavailable))

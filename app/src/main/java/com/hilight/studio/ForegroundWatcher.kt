@@ -14,7 +14,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
-import android.util.Log
 
 /**
  * Applies FOREGROUND rules: while a chosen app is on screen, HiLight holds that app's look.
@@ -65,7 +64,7 @@ class ForegroundWatcher : Service() {
                     }
                 }
             }.onFailure {
-                Log.w("HiLightForeground", "foreground poll failed", it)
+                AppLog.w("HiLightForeground", "foreground poll failed", it)
             }
             if (!stopped && plan.trackForegroundApps) handler.postDelayed(this, POLL_MS)
         }
@@ -85,13 +84,13 @@ class ForegroundWatcher : Service() {
         runCatching {
             startForeground(NOTIFICATION_ID, notification(plan))
         }.onFailure {
-            Log.w("HiLightForeground", "startForeground failed in onCreate", it)
+            AppLog.w("HiLightForeground", "startForeground failed in onCreate", it)
             stopSelf()
         }
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Log.w("HiLightForeground", "foreground watcher timeout (startId=$startId type=$fgsType); stopping")
+        AppLog.w("HiLightForeground", "foreground watcher timeout (startId=$startId type=$fgsType); stopping")
         stopped = true
         runCatching { stopSelf() }
     }
@@ -126,7 +125,7 @@ class ForegroundWatcher : Service() {
         runCatching {
             startForeground(NOTIFICATION_ID, notification(next))
         }.onFailure {
-            Log.w("HiLightForeground", "startForeground failed in applyPlan", it)
+            AppLog.w("HiLightForeground", "startForeground failed in applyPlan", it)
             stopSelf()
             return
         }
@@ -149,7 +148,7 @@ class ForegroundWatcher : Service() {
                 if (stopped) return@post
                 if (plan.trackFaceDown) {
                     runCatching { faceDownTracker.start() }
-                        .onFailure { Log.w("HiLightForeground", "faceDownTracker start failed", it) }
+                        .onFailure { AppLog.w("HiLightForeground", "faceDownTracker start failed", it) }
                     // Close the tiny race where teardown began after the check above but while
                     // SensorManager was registering the listener.
                     if (stopped) runCatching { faceDownTracker.stop() }
@@ -246,7 +245,7 @@ class ForegroundWatcher : Service() {
                     SyncResult.STOPPED
                 }
             }.onFailure {
-                Log.w("HiLightForeground", "could not update foreground watcher", it)
+                AppLog.w("HiLightForeground", "could not update foreground watcher", it)
             }.getOrDefault(SyncResult.FAILED)
         }
 

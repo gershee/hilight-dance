@@ -18,7 +18,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
-import android.util.Log
 import com.hilight.core.MusicAnalyzer
 import com.hilight.core.MusicShuffle
 import com.hilight.core.MusicStyles
@@ -69,7 +68,7 @@ class MusicService : Service() {
             return START_NOT_STICKY
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            Log.w(TAG, "start refused: RECORD_AUDIO not granted")
+            AppLog.w(TAG, "start refused: RECORD_AUDIO not granted")
             store.stopMusic(MusicStopReason.NO_PERMISSION)
             stopSelf()
             return START_NOT_STICKY
@@ -86,7 +85,7 @@ class MusicService : Service() {
         } catch (t: Throwable) {
             // ForegroundServiceStartNotAllowedException / SecurityException: started from the
             // background without a visible activity. MusicLaunchActivity exists to avoid this.
-            Log.w(TAG, "startForeground failed", t)
+            AppLog.w(TAG, "startForeground failed", t)
             runCatching { store.stopMusic(MusicStopReason.CAPTURE_FAILED) }
             stopSelf()
             return START_NOT_STICKY
@@ -95,7 +94,7 @@ class MusicService : Service() {
             val mpm = getSystemService(MediaProjectionManager::class.java)
             val p = if (mpm != null) {
                 runCatching { mpm.getMediaProjection(projectionCode, projectionData) }
-                    .onFailure { Log.w(TAG, "getMediaProjection failed", it) }
+                    .onFailure { AppLog.w(TAG, "getMediaProjection failed", it) }
                     .getOrNull()
             } else null
             if (p != null) {
@@ -103,7 +102,7 @@ class MusicService : Service() {
                 runCatching {
                     p.registerCallback(object : MediaProjection.Callback() {
                         override fun onStop() {
-                            Log.i(TAG, "media projection stopped by the system or user")
+                            AppLog.i(TAG, "media projection stopped by the system or user")
                             projection = null
                             configuredSource = null
                             runCatching {
@@ -113,21 +112,21 @@ class MusicService : Service() {
                                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
                                 )
                             }.onFailure {
-                                Log.w(TAG, "could not drop mediaProjection foreground service type", it)
+                                AppLog.w(TAG, "could not drop mediaProjection foreground service type", it)
                             }
                         }
                     }, main)
-                }.onFailure { Log.w(TAG, "registerCallback failed", it) }
+                }.onFailure { AppLog.w(TAG, "registerCallback failed", it) }
                 projection = p
                 // Force the loop to rebuild the phone input around the new projection.
                 configuredSource = null
-                Log.i(TAG, "media projection granted for playback capture")
+                AppLog.i(TAG, "media projection granted for playback capture")
             }
         }
         if (media == null) {
             // Only while a session runs: track changes and artwork colours, never stored.
             runCatching { media = MusicMedia(this, trackState).also { it.start() } }
-                .onFailure { Log.w(TAG, "could not start MusicMedia", it) }
+                .onFailure { AppLog.w(TAG, "could not start MusicMedia", it) }
         }
         if (registerThermalGuard()) {
             // Device already SEVERE or worse before loop starts.
@@ -138,7 +137,7 @@ class MusicService : Service() {
             runCatching {
                 loop = Thread(::runLoop, "hilight-music").also { it.start() }
             }.onFailure {
-                Log.w(TAG, "could not start music thread", it)
+                AppLog.w(TAG, "could not start music thread", it)
                 runCatching { store.stopMusic(MusicStopReason.CAPTURE_FAILED) }
                 stopSelf()
             }
@@ -147,7 +146,7 @@ class MusicService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Log.w(TAG, "foreground service timeout (startId=$startId type=$fgsType); stopping cleanly")
+        AppLog.w(TAG, "foreground service timeout (startId=$startId type=$fgsType); stopping cleanly")
         runCatching { stop(MusicStopReason.SERVICE_GONE) }
         runCatching { stopSelf() }
     }
@@ -164,7 +163,7 @@ class MusicService : Service() {
         projection = null
         runCatching { store.closeMusicLinkAfterServiceStop() }
         runCatching { store.onMusicServiceGone() }
-        Log.i(TAG, "service destroyed")
+        AppLog.i(TAG, "service destroyed")
         super.onDestroy()
     }
 
@@ -225,7 +224,7 @@ class MusicService : Service() {
                 val visualizerSilent = vis != null && audio?.isMusicActive == true &&
                     frameStart - maxOf(vis.lastSignalMs, vis.startedMs) > VISUALIZER_SILENT_MS
                 if (visualizerSilent && projection != null) {
-                    Log.i(TAG, "visualizer silent while media plays; switching to playback capture")
+                    AppLog.i(TAG, "visualizer silent while media plays; switching to playback capture")
                     visualizerFailed = true
                     configuredSource = null
                     continue
@@ -261,7 +260,7 @@ class MusicService : Service() {
                 if (lastStyle != styleKey) {
                     styles.reset()
                     lastStyle = styleKey
-                    Log.i(TAG, "style -> $styleKey" + if (settings.shuffle) " (${shuffle.lastReason()})" else "")
+                    AppLog.i(TAG, "style -> $styleKey" + if (settings.shuffle) " (${shuffle.lastReason()})" else "")
                 }
                 styles.setPalette(track.palette)
                 val frame = styles.frame(
@@ -281,7 +280,7 @@ class MusicService : Service() {
                 if (snap.silent || current == null) {
                     if (silentSinceMs < 0) silentSinceMs = now
                     if (now - silentSinceMs >= settings.silenceStopMs()) {
-                        Log.i(TAG, "silent for ${(now - silentSinceMs) / 1000}s, stopping")
+                        AppLog.i(TAG, "silent for ${(now - silentSinceMs) / 1000}s, stopping")
                         stop(MusicStopReason.SILENCE)
                         break
                     }
@@ -290,14 +289,14 @@ class MusicService : Service() {
                 }
                 val remainingMs = store.musicRemainingMs()
                 if (!settings.alwaysOn && store.musicActive.value && remainingMs <= 0) {
-                    Log.i(TAG, "session cap reached, stopping")
+                    AppLog.i(TAG, "session cap reached, stopping")
                     stop(MusicStopReason.SESSION_CAP)
                     break
                 }
                 if (!lastResult.ok && lastResult != MusicLink.Result.INACTIVE) {
                     if (noRendererSinceMs < 0) noRendererSinceMs = now
                     if (now - noRendererSinceMs >= MusicLimits.NO_RENDERER_STOP_MS) {
-                        Log.w(TAG, "no renderer accepted frames for 15 s (${lastResult.code}), stopping")
+                        AppLog.w(TAG, "no renderer accepted frames for 15 s (${lastResult.code}), stopping")
                         stop(MusicStopReason.NO_RENDERER)
                         break
                     }
@@ -332,7 +331,7 @@ class MusicService : Service() {
                 if (now - lastLogMs >= LOG_MS) {
                     lastLogMs = now
                     val remStr = if (settings.alwaysOn) "always-on" else "${store.musicRemainingMs() / 1000}s"
-                    Log.i(
+                    AppLog.i(
                         TAG,
                         "fps=$fps feed=${current?.feed} link=${lastResult.code} ok=$okFrames/$frames " +
                             "style=$styleKey art=${track.palette?.size ?: 0} track=${track.serial} " +
@@ -352,10 +351,10 @@ class MusicService : Service() {
         } catch (_: InterruptedException) {
             // shutting down
         } catch (t: Throwable) {
-            Log.w(TAG, "music loop failed", t)
+            AppLog.w(TAG, "music loop failed", t)
             runCatching { stop(MusicStopReason.CAPTURE_FAILED) }
         } finally {
-            Log.i(TAG, "loop ended after $frames frames ($okFrames delivered, last ${lastResult.code})")
+            AppLog.i(TAG, "loop ended after $frames frames ($okFrames delivered, last ${lastResult.code})")
         }
     }
 
@@ -366,7 +365,7 @@ class MusicService : Service() {
         if (!wantMic) { mic?.stop(); mic = null }
         if (wantMic && mic == null) {
             mic = PcmCapture.mic(this).takeIf { it.start() }
-            if (mic == null) Log.w(TAG, "microphone input could not start")
+            if (mic == null) AppLog.w(TAG, "microphone input could not start")
         }
         phone?.stop()
         phone = null
@@ -375,13 +374,13 @@ class MusicService : Service() {
             val usePlayback = p != null && (settings.preferPlaybackCapture || visualizerFailed)
             if (usePlayback) {
                 phone = PcmCapture.playback(this, p).takeIf { it.start() }
-                if (phone == null) Log.w(TAG, "playback capture could not start")
+                if (phone == null) AppLog.w(TAG, "playback capture could not start")
             }
             if (phone == null) {
                 phone = VisualizerCapture(this).takeIf { it.start() }
                 if (phone == null) {
                     visualizerFailed = true
-                    Log.w(TAG, "visualizer could not start" +
+                    AppLog.w(TAG, "visualizer could not start" +
                         if (p == null) "; grant phone-audio capture to use playback capture" else "")
                     if (p != null) {
                         phone = PcmCapture.playback(this, p).takeIf { it.start() }
@@ -391,7 +390,7 @@ class MusicService : Service() {
         }
         configuredSource = settings.source
         configuredPreferPlayback = settings.preferPlaybackCapture
-        Log.i(TAG, "inputs: mic=${mic?.feed} phone=${phone?.feed} (source ${settings.source.key})")
+        AppLog.i(TAG, "inputs: mic=${mic?.feed} phone=${phone?.feed} (source ${settings.source.key})")
         return mic != null || phone != null
     }
 
@@ -450,12 +449,12 @@ class MusicService : Service() {
                 handleThermalStatus(status)
             }
             val registered = runCatching { pm.addThermalStatusListener(mainExecutor, listener) }
-                .onFailure { Log.w(TAG, "could not register thermal status listener", it) }
+                .onFailure { AppLog.w(TAG, "could not register thermal status listener", it) }
                 .isSuccess
             if (registered) thermalListener = listener
         }
         val current = runCatching { pm.currentThermalStatus }
-            .onFailure { Log.w(TAG, "could not read current thermal status", it) }
+            .onFailure { AppLog.w(TAG, "could not read current thermal status", it) }
             .getOrDefault(PowerManager.THERMAL_STATUS_NONE)
         return handleThermalStatus(current)
     }
@@ -465,13 +464,13 @@ class MusicService : Service() {
         val listener = thermalListener ?: return
         thermalListener = null
         runCatching { pm.removeThermalStatusListener(listener) }
-            .onFailure { Log.w(TAG, "could not unregister thermal status listener", it) }
+            .onFailure { AppLog.w(TAG, "could not unregister thermal status listener", it) }
     }
 
     private fun handleThermalStatus(status: Int): Boolean {
         return when (thermalActionForStatus(status)) {
             ThermalAction.STOP -> {
-                Log.w(TAG, "thermal status=$status (SEVERE+); stopping Music Mode")
+                AppLog.w(TAG, "thermal status=$status (SEVERE+); stopping Music Mode")
                 thermalDimmed = false
                 store.setMusicThermalState(0f, false)
                 postThermalStopNotification()
@@ -480,13 +479,13 @@ class MusicService : Service() {
                 true
             }
             ThermalAction.DIM_HALF -> {
-                if (!thermalDimmed) Log.i(TAG, "thermal status=$status (MODERATE); dimming to 50% of cap")
+                if (!thermalDimmed) AppLog.i(TAG, "thermal status=$status (MODERATE); dimming to 50% of cap")
                 thermalDimmed = true
                 store.setMusicThermalState(0.5f, true)
                 false
             }
             ThermalAction.NORMAL -> {
-                if (thermalDimmed) Log.i(TAG, "thermal status=$status (normal); restoring cap")
+                if (thermalDimmed) AppLog.i(TAG, "thermal status=$status (normal); restoring cap")
                 thermalDimmed = false
                 store.setMusicThermalState(1.0f, false)
                 false
@@ -527,7 +526,7 @@ class MusicService : Service() {
                     .setLocalOnly(true)
                     .build(),
             )
-        }.onFailure { Log.w(TAG, "could not post thermal stop notification", it) }
+        }.onFailure { AppLog.w(TAG, "could not post thermal stop notification", it) }
     }
 
     private fun notification(): Notification {
@@ -587,7 +586,7 @@ class MusicService : Service() {
                 intent.putExtra(EXTRA_RESULT_DATA, projectionData)
             }
             return runCatching { ctx.startForegroundService(intent); true }
-                .onFailure { Log.w(TAG, "could not start music service", it) }
+                .onFailure { AppLog.w(TAG, "could not start music service", it) }
                 .getOrDefault(false)
         }
 

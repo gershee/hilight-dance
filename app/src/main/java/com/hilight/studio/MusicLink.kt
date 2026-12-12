@@ -2,7 +2,6 @@ package com.hilight.studio
 
 import android.content.Context
 import android.os.SystemClock
-import android.util.Log
 import com.hilight.core.MusicFrameServer
 
 /**
@@ -38,7 +37,7 @@ class MusicLink(private val ctx: Context) {
         val now = SystemClock.elapsedRealtime()
         client?.let { c ->
             if (c.send(colors)) return Result.OK_SOCKET
-            Log.i(TAG, "music stream: send failed on port $connectedPort, reconnecting")
+            AppLog.i(TAG, "music stream: send failed on port $connectedPort, reconnecting")
             close()
             nextAttemptMs = now + RETRY_FAST_MS
         }
@@ -47,10 +46,10 @@ class MusicLink(private val ctx: Context) {
         val endpoint = Bridge.readMusicEndpoint(ctx) ?: return Result.NO_ENDPOINT
         val fresh = MusicFrameServer.Client.connect(endpoint.port, endpoint.token, CONNECT_TIMEOUT_MS)
             ?: run {
-                Log.w(TAG, "music stream: connect to 127.0.0.1:${endpoint.port} refused or failed")
+                AppLog.w(TAG, "music stream: connect to 127.0.0.1:${endpoint.port} refused or failed")
                 return Result.FAILED
             }
-        Log.i(TAG, "music stream: connected to renderer ${endpoint.rendererInstanceId} on ${endpoint.port}")
+        AppLog.i(TAG, "music stream: connected to renderer ${endpoint.rendererInstanceId} on ${endpoint.port}")
         client = fresh
         connectedPort = endpoint.port
         return if (fresh.send(colors)) Result.OK_SOCKET else Result.FAILED

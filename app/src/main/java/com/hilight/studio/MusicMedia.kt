@@ -10,7 +10,6 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.HandlerThread
-import android.util.Log
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.graphics.scale
 import androidx.core.net.toUri
@@ -135,10 +134,10 @@ class MusicMedia(private val ctx: Context, private val state: MusicTrackState) {
                 m.addOnActiveSessionsChangedListener(sessionsListener, component, handler)
                 rebind(m.getActiveSessions(component))
             } catch (e: SecurityException) {
-                Log.w(TAG, "no notification-listener access for media sessions", e)
+                AppLog.w(TAG, "no notification-listener access for media sessions", e)
                 state.onAccessDenied()
             } catch (t: Throwable) {
-                Log.w(TAG, "media session watch failed", t)
+                AppLog.w(TAG, "media session watch failed", t)
                 state.onNoSession()
             }
         }

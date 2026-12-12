@@ -12,7 +12,6 @@ import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import rikka.shizuku.Shizuku
@@ -104,7 +103,7 @@ class ShizukuRecoveryNotification(private val context: Context) {
                 .setContentIntent(pending).setAutoCancel(true).setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_STATUS).setLocalOnly(true).build())
             prefs.edit().putBoolean("shizukuLossNotified", true).apply()
-        }.onFailure { Log.w("HiLightRecovery", "could not post recovery notification", it) }
+        }.onFailure { AppLog.w("HiLightRecovery", "could not post recovery notification", it) }
     }
 
     fun scheduleAfterBoot() {

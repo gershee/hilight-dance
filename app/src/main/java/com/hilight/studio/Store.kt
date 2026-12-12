@@ -618,7 +618,7 @@ class Store private constructor(private val app: Context) {
             main.post {
                 runCatching {
                     if (shizuku.state.value == ShizukuBackend.State.CONNECTED) {
-                        Log.i(TAG, "shizuku binder back / renderer connected")
+                        AppLog.i(TAG, "shizuku binder back / renderer connected")
                     }
                     if (shizuku.unresolvedIncompatibleRenderer.value) {
                         holdForUnresolvedIncompatibleShizuku()
@@ -635,7 +635,7 @@ class Store private constructor(private val app: Context) {
                     updateShizukuRecoveryNotice()
                     maybeOfferMusicResume()
                     HiLightTile.refresh(app)
-                }.onFailure { Log.w(TAG, "shizuku availability handler failed", it) }
+                }.onFailure { AppLog.w(TAG, "shizuku availability handler failed", it) }
             }
         }
         shizuku.onConfirmedServiceExit = { exit ->
@@ -645,7 +645,7 @@ class Store private constructor(private val app: Context) {
                     checkMusicShizukuLoss()
                     updateShizukuRecoveryNotice()
                     HiLightTile.refresh(app)
-                }.onFailure { Log.w(TAG, "shizuku exit handler failed", it) }
+                }.onFailure { AppLog.w(TAG, "shizuku exit handler failed", it) }
             }
         }
         root.onStateChanged = {
@@ -794,7 +794,7 @@ class Store private constructor(private val app: Context) {
         runCatching {
             shizuku.refresh()
             refreshStatus()
-        }.onFailure { Log.w(TAG, "reconnectShizuku failed", it) }
+        }.onFailure { AppLog.w(TAG, "reconnectShizuku failed", it) }
     }
 
     private fun checkMusicShizukuLoss() {
@@ -1487,7 +1487,7 @@ class Store private constructor(private val app: Context) {
         cancelMusicResumeNotification()
         if (_musicActive.value) return
         val capLabel = if (_music.value.alwaysOn) "always-on" else "${_music.value.sessionMs() / 1000}s"
-        Log.i(TAG, "music: session started (${_music.value.style.key}, ${_music.value.source.key}, cap $capLabel)")
+        AppLog.i(TAG, "music: session started (${_music.value.style.key}, ${_music.value.source.key}, cap $capLabel)")
         musicStartedElapsedMs = SystemClock.elapsedRealtime()
         musicThermalScale = 1.0f
         musicThermalDimmed = false
@@ -1517,7 +1517,7 @@ class Store private constructor(private val app: Context) {
         _musicActive.value = false
         musicArmPending = false
         if (wasActive) {
-            Log.i(TAG, "music: session stopped ($reason)")
+            AppLog.i(TAG, "music: session stopped ($reason)")
             _musicLastStop.value = reason
             // The renderer sees ambient leave "music" with no arm, closes the window and runs its
             // full three-pass black cleanup (or keeps showing the ordinary look if the master
@@ -1582,7 +1582,7 @@ class Store private constructor(private val app: Context) {
                     .setLocalOnly(true)
                     .build(),
             )
-        }.onFailure { Log.w(TAG, "could not post music resume notification", it) }
+        }.onFailure { AppLog.w(TAG, "could not post music resume notification", it) }
     }
 
     private fun cancelMusicResumeNotification() {
@@ -1645,7 +1645,7 @@ class Store private constructor(private val app: Context) {
                 }
             }
         }.onFailure {
-            Log.w(TAG, "pushMusicFrame failed unexpectedly", it)
+            AppLog.w(TAG, "pushMusicFrame failed unexpectedly", it)
         }.getOrDefault(MusicLink.Result.FAILED)
     }
 
@@ -2800,7 +2800,7 @@ class Store private constructor(private val app: Context) {
             Bridge.writeState(app, idle)
             shizuku.stageAndTryPushSafeIdle(idle)
             incompatibleShizukuFenceRevision = revision
-            Log.w(TAG, "incompatible Shizuku removal unresolved; all renderer routing is fenced")
+            AppLog.w(TAG, "incompatible Shizuku removal unresolved; all renderer routing is fenced")
         }
 
         drivingTransport = null
@@ -2858,7 +2858,7 @@ class Store private constructor(private val app: Context) {
             if (!exited) {
                 _status.value = source
                 handoffAwaitingRetry = true
-                Log.e(TAG, "renderer exit was not confirmed; destination remains fenced")
+                AppLog.e(TAG, "renderer exit was not confirmed; destination remains fenced")
                 return
             }
             if (from == Transport.ADB || from == Transport.ROOT) {
@@ -2879,7 +2879,7 @@ class Store private constructor(private val app: Context) {
                             else -> Transport.ADB
                         }
                         handoffAwaitingRetry = true
-                        Log.e(TAG, "another bridge renderer remains; destination stays fenced")
+                        AppLog.e(TAG, "another bridge renderer remains; destination stays fenced")
                     } else {
                         onExactSourceExitConfirmed(from, to)
                     }
@@ -2974,7 +2974,7 @@ class Store private constructor(private val app: Context) {
                 return
             }
             if (SystemClock.elapsedRealtime() >= deadline) {
-                Log.w(TAG, "renderer handoff timed out; leaving both outputs disabled")
+                AppLog.w(TAG, "renderer handoff timed out; leaving both outputs disabled")
                 // Preserve the handoff target/pending output as a hard routing fence. A torn or
                 // competing status writer cannot turn timeout into permission to replay output.
                 drivingTransport = null
@@ -3223,7 +3223,7 @@ class Store private constructor(private val app: Context) {
                 return
             }
             if (SystemClock.elapsedRealtime() >= deadline) {
-                Log.w(TAG, "root takeover timed out waiting for renderer release; staying disabled")
+                AppLog.w(TAG, "root takeover timed out waiting for renderer release; staying disabled")
                 rootTransition = false
                 retainRootTakeoverFence(status)
                 return

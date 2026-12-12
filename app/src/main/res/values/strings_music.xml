@@ -114,4 +114,8 @@
     <string name="music_thermal_channel">Thermal protection</string>
     <string name="music_thermal_notice_title">Music Mode stopped (phone warm)</string>
     <string name="music_thermal_notice_body">HiLight stopped Music Mode because the device reached a high thermal state. Let the phone cool down before restarting.</string>
+
+    <string name="setup_debug_log_body">Copies the last 300 lines of HiLight\'s in-app log (music, thermal, and Shizuku events; no messages, contacts, or personal data).</string>
+    <string name="setup_debug_log_copy">Copy debug log</string>
+    <string name="setup_debug_log_copied">Debug log copied</string>
 </resources>
