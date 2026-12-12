@@ -101,6 +101,11 @@
     <string name="music_stop_master_off">HiLight switched off</string>
     <string name="music_stop_service_gone">the music service was stopped by Android</string>
     <string name="music_stop_thermal">phone got too warm (thermal protection)</string>
+    <string name="music_stop_shizuku_disconnected">Shizuku stopped — tap to reconnect</string>
+
+    <string name="shizuku_error_stopped">Shizuku stopped — tap to reconnect</string>
+    <string name="shizuku_reconnect">Reconnect</string>
+    <string name="main_shizuku_stopped_pill">Shizuku stopped</string>
 
     <string name="music_channel_name">Music Mode</string>
     <string name="music_notification_title">Music Mode is on</string>

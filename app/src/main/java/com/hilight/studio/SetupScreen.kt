@@ -1026,13 +1026,32 @@ private fun ShizukuCard(store: Store, state: ShizukuBackend.State) {
                     }
 
                     ShizukuBackend.State.NOT_RUNNING -> {
-                        Caption(stringResource(R.string.shizuku_not_running_body))
+                        val stopped = store.shizuku.stoppedNotice.collectAsStateWithLifecycle().value
+                        Caption(
+                            stringResource(
+                                if (stopped) R.string.shizuku_error_stopped
+                                else R.string.shizuku_not_running_body
+                            )
+                        )
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = { openShizuku(ctx) }) {
-                                ButtonLabel(stringResource(R.string.shizuku_open))
+                            if (stopped) {
+                                Button(onClick = { store.reconnectShizuku() }) {
+                                    ButtonLabel(stringResource(R.string.shizuku_reconnect))
+                                }
+                            } else {
+                                Button(onClick = { openShizuku(ctx) }) {
+                                    ButtonLabel(stringResource(R.string.shizuku_open))
+                                }
                             }
-                            TextButton(onClick = { store.shizuku.refresh() }) {
-                                ButtonLabel(stringResource(R.string.shizuku_check_again))
+                            TextButton(onClick = {
+                                if (stopped) openShizuku(ctx) else store.shizuku.refresh()
+                            }) {
+                                ButtonLabel(
+                                    stringResource(
+                                        if (stopped) R.string.shizuku_open
+                                        else R.string.shizuku_check_again
+                                    )
+                                )
                             }
                         }
                         TextButton(onClick = { restartApp(ctx) }) {
@@ -1064,8 +1083,14 @@ private fun ShizukuCard(store: Store, state: ShizukuBackend.State) {
                                 ?: stringResource(R.string.shizuku_unreachable)
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = { store.shizuku.refresh() }) {
-                                ButtonLabel(stringResource(R.string.shizuku_retry))
+                            Button(onClick = { store.reconnectShizuku() }) {
+                                ButtonLabel(
+                                    stringResource(
+                                        if (store.shizuku.errorRes() == R.string.shizuku_error_stopped)
+                                            R.string.shizuku_reconnect
+                                        else R.string.shizuku_retry
+                                    )
+                                )
                             }
                             TextButton(onClick = { openShizuku(ctx) }) {
                                 ButtonLabel(stringResource(R.string.shizuku_open))

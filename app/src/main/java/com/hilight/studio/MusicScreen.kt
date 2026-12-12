@@ -47,7 +47,10 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
     val blocked by store.musicBlocked.collectAsStateWithLifecycle()
     val status by store.status.collectAsStateWithLifecycle()
     val activeTransport by store.activeTransport.collectAsStateWithLifecycle()
+    val selectedTransport by store.transport.collectAsStateWithLifecycle()
+    val shizukuStoppedNotice by store.shizuku.stoppedNotice.collectAsStateWithLifecycle()
     val connected = store.isRendererConnectedForUi(status)
+    val shizukuStopped = !connected && shizukuStoppedNotice && selectedTransport != Transport.ADB
     fun update(block: (MusicSettings) -> MusicSettings) = store.setMusic(block(settings))
 
     // ---------------------------------------------------------------- hero + switch
@@ -89,8 +92,21 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
             )
         }
         if (!connected) {
-            Caption(stringResource(R.string.music_no_renderer))
-            TextButton(onClick = onOpenSetup) { ButtonLabel(stringResource(R.string.live_status_open_setup)) }
+            Caption(
+                stringResource(
+                    if (shizukuStopped) R.string.shizuku_error_stopped else R.string.music_no_renderer
+                )
+            )
+            TextButton(onClick = {
+                if (shizukuStopped) store.reconnectShizuku()
+                onOpenSetup()
+            }) {
+                ButtonLabel(
+                    stringResource(
+                        if (shizukuStopped) R.string.shizuku_reconnect else R.string.live_status_open_setup
+                    )
+                )
+            }
         } else if (activeTransport == Transport.ADB || activeTransport == Transport.ROOT) {
             Caption(stringResource(R.string.music_adb_note))
         }

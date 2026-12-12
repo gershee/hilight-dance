@@ -100,7 +100,7 @@ class MusicMedia(private val ctx: Context, private val state: MusicTrackState) {
     private val thread = HandlerThread("hilight-music-media").apply { start() }
     private val handler = Handler(thread.looper)
     private val component = ComponentName(ctx, NotificationTrigger::class.java)
-    private val manager = ctx.getSystemService(MediaSessionManager::class.java)
+    private val manager: MediaSessionManager? = ctx.getSystemService(MediaSessionManager::class.java)
 
     private var controllers: List<MediaController> = emptyList()
     private var started = false
@@ -126,9 +126,14 @@ class MusicMedia(private val ctx: Context, private val state: MusicTrackState) {
                 state.onAccessDenied()
                 return@post
             }
+            val m = manager
+            if (m == null) {
+                state.onNoSession()
+                return@post
+            }
             try {
-                manager.addOnActiveSessionsChangedListener(sessionsListener, component, handler)
-                rebind(manager.getActiveSessions(component))
+                m.addOnActiveSessionsChangedListener(sessionsListener, component, handler)
+                rebind(m.getActiveSessions(component))
             } catch (e: SecurityException) {
                 Log.w(TAG, "no notification-listener access for media sessions", e)
                 state.onAccessDenied()
@@ -142,7 +147,7 @@ class MusicMedia(private val ctx: Context, private val state: MusicTrackState) {
     fun stop() {
         handler.post {
             started = false
-            runCatching { manager.removeOnActiveSessionsChangedListener(sessionsListener) }
+            runCatching { manager?.removeOnActiveSessionsChangedListener(sessionsListener) }
             controllers.forEach { runCatching { it.unregisterCallback(callback) } }
             controllers = emptyList()
             cachedArt = null

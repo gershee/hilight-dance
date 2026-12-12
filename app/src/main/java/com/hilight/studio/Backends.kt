@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.DeadObjectException
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -93,8 +94,37 @@ internal enum class ShizukuPermission { GRANTED, DENIED, UNAVAILABLE }
 internal fun shizukuPermission(check: () -> Int): ShizukuPermission = try {
     if (check() == PackageManager.PERMISSION_GRANTED) ShizukuPermission.GRANTED
     else ShizukuPermission.DENIED
-} catch (_: RuntimeException) {
+} catch (_: Throwable) {
     ShizukuPermission.UNAVAILABLE
+}
+
+/** Guards any Shizuku/binder IPC call against DeadObjectException, RemoteException, or IllegalStateException. */
+internal inline fun <T> shizukuSafeCall(
+    onFailure: (Throwable) -> Unit = {},
+    block: () -> T,
+): T? = try {
+    block()
+} catch (t: Throwable) {
+    onFailure(t)
+    null
+}
+
+internal fun isShizukuDisconnectError(t: Throwable): Boolean =
+    t is DeadObjectException || t is RemoteException ||
+        t is IllegalStateException || t is SecurityException
+
+internal fun shouldStopMusicOnShizukuLoss(
+    musicActive: Boolean,
+    drivingTransport: Transport?,
+    activeTransport: Transport,
+    shizukuState: ShizukuBackend.State,
+    rendererConnected: Boolean,
+): Boolean {
+    if (!musicActive) return false
+    if (drivingTransport != Transport.SHIZUKU && activeTransport != Transport.SHIZUKU) return false
+    if (rendererConnected && activeTransport != Transport.SHIZUKU) return false
+    return shizukuState != ShizukuBackend.State.CONNECTED &&
+        shizukuState != ShizukuBackend.State.CONNECTING
 }
 
 /** Fixed token for a Shizuku error string; never the free-text exception message. */
@@ -104,6 +134,7 @@ internal fun shizukuErrorCode(errorRes: Int?): String = when (errorRes) {
     R.string.shizuku_error_dead_binder -> "dead_binder"
     R.string.shizuku_error_renderer_incompatible -> "renderer_incompatible"
     R.string.shizuku_error_not_attached -> "not_attached"
+    R.string.shizuku_error_stopped -> "stopped"
     else -> "other"
 }
 
@@ -328,6 +359,9 @@ class ShizukuBackend(private val ctx: Context) : Backend {
 
     private val _state = MutableStateFlow(State.NOT_RUNNING)
     val state: StateFlow<State> = _state.asStateFlow()
+    private val _stoppedNotice = MutableStateFlow(false)
+    val stoppedNotice: StateFlow<Boolean> = _stoppedNotice.asStateFlow()
+    private var everConnected = false
     private val main = Handler(Looper.getMainLooper())
     private val reconnect = ShizukuReconnectQueue { main.post(it) }
 
@@ -340,7 +374,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
     private var lastErrorRes: Int? = null
 
     /** Latest staged document; Store explicitly decides when ownership makes replay safe. */
-    private var pending: String? = null
+    @Volatile private var pending: String? = null
 
     /** One automatic remove/rebind is allowed before an incompatible renderer fails closed. */
     private var compatibilityRebindAttempted = false
@@ -482,7 +516,14 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             connectionAttemptActive = false
             peekAwaitingCallback = false
 
-            val candidate = IHiLightService.Stub.asInterface(binder)
+            val candidate = shizukuSafeCall(
+                onFailure = { Log.w(TAG, "asInterface failed", it) },
+            ) { IHiLightService.Stub.asInterface(binder) }
+            if (candidate == null) {
+                lastErrorRes = R.string.shizuku_error_dead_binder
+                fenceUnknownConnection("Shizuku returned a null interface")
+                return
+            }
             if (trackServiceBinder(candidate) == null) {
                 fenceUntrackableCandidate(candidate)
                 return
@@ -495,14 +536,14 @@ class ShizukuBackend(private val ctx: Context) : Backend {
                 return
             }
             service?.let { current ->
-                if (current.asBinder() == binder) return
+                if (current.binderSafe() == binder) return
                 _state.value = State.FAILED
                 Log.w(TAG, "second renderer connected while current renderer still owns output")
                 quarantineUnexpectedCandidate(candidate)
                 return
             }
             incompatibleService?.let { fenced ->
-                if (fenced.asBinder() == binder) return
+                if (fenced.binderSafe() == binder) return
                 _state.value = State.FAILED
                 Log.w(TAG, "new user service arrived before fenced binder died")
                 quarantineUnexpectedCandidate(candidate)
@@ -522,7 +563,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
                 )
                 return
             }
-            if (!binder.pingBinder()) {
+            if (!binder.pingSafe()) {
                 // pingBinder=false is not exit proof. Keep this identity fenced until its own
                 // DeathRecipient fires; a generic ServiceConnection callback is binder-ambiguous.
                 lastErrorRes = R.string.shizuku_error_dead_binder
@@ -555,6 +596,8 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             lastCompleteStatus = JSONObject(check.status.toString())
             lastError = null
             lastErrorRes = null
+            everConnected = true
+            _stoppedNotice.value = false
             _state.value = State.CONNECTED
             val rendererStatus = check.status
             val rendererBuild = rendererStatus.optInt("rendererVersionCode", -1)
@@ -581,19 +624,43 @@ class ShizukuBackend(private val ctx: Context) : Backend {
 
     private val permissionListener =
         Shizuku.OnRequestPermissionResultListener { _, grantResult ->
-            if (grantResult == PackageManager.PERMISSION_GRANTED) bind() else {
-                _state.value = State.NEEDS_PERMISSION
+            main.post {
+                runCatching {
+                    if (grantResult == PackageManager.PERMISSION_GRANTED) bind() else {
+                        _state.value = State.NEEDS_PERMISSION
+                    }
+                }.onFailure { Log.w(TAG, "permission listener failed", it) }
             }
         }
 
     init {
-        Shizuku.addRequestPermissionResultListener(permissionListener)
-        Shizuku.addBinderReceivedListenerSticky { refresh() }
-        Shizuku.addBinderDeadListener {
-            handleManagerBinderDeath()
-        }
-        refresh()
+        runCatching { Shizuku.addRequestPermissionResultListener(permissionListener) }
+            .onFailure { Log.w(TAG, "addRequestPermissionResultListener failed", it) }
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky {
+                main.post {
+                    runCatching { refresh() }
+                        .onFailure { Log.w(TAG, "binder received refresh failed", it) }
+                }
+            }
+        }.onFailure { Log.w(TAG, "addBinderReceivedListenerSticky failed", it) }
+        runCatching {
+            Shizuku.addBinderDeadListener {
+                main.post {
+                    runCatching { handleManagerBinderDeath() }
+                        .onFailure { Log.w(TAG, "binder dead handler failed", it) }
+                }
+            }
+        }.onFailure { Log.w(TAG, "addBinderDeadListener failed", it) }
+        runCatching { refresh() }
+            .onFailure { Log.w(TAG, "initial Shizuku refresh failed", it) }
     }
+
+    private fun IHiLightService?.binderSafe(): IBinder? =
+        shizukuSafeCall { this?.asBinder() }
+
+    private fun IBinder?.pingSafe(): Boolean =
+        if (this == null) false else shizukuSafeCall { this.pingBinder() } ?: false
 
     fun isInstalled(): Boolean = runCatching {
         ctx.packageManager.getPackageInfo(SHIZUKU_PKG, 0)
@@ -610,13 +677,14 @@ class ShizukuBackend(private val ctx: Context) : Backend {
     fun refresh() {
         if (_unresolvedIncompatibleRenderer.value || releaseTerminationBinder != null) return
         service?.let { current ->
-            if (current.asBinder().pingBinder()) return
+            val currentBinder = current.binderSafe()
+            if (currentBinder.pingSafe()) return
             // A failed ping is not a confirmed process exit. Preserve the binder as an ownership
             // fence and remove it before attempting any replacement.
             service = null
             incompatibleService = current
             incompatibleStatus = lastCompleteStatus.takeIf {
-                lastCompleteStatusBinder == current.asBinder()
+                lastCompleteStatusBinder == currentBinder
             }
             awaitingCompatibilityDisconnect = true
             rebindAfterCompatibilityDisconnect = true
@@ -627,10 +695,14 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             return
         }
         if (connectionAttemptActive || _state.value == State.CONNECTING) return
-        if (!Shizuku.pingBinder()) {
+        if (!binderPresent()) {
             if (!isInstalled()) {
                 _state.value = State.NOT_INSTALLED
                 return
+            }
+            if (everConnected) {
+                _stoppedNotice.value = true
+                lastErrorRes = R.string.shizuku_error_stopped
             }
             // Shizuku hands its binder to an app when that app's process starts. A Shizuku started
             // *after* this process therefore stays invisible until the app is reopened — verified on
@@ -692,7 +764,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
     /** Asks Shizuku for access; the user confirms in Shizuku's own dialog. */
     fun requestPermission() {
         if (_unresolvedIncompatibleRenderer.value || releaseTerminationBinder != null) return
-        if (!Shizuku.pingBinder()) {
+        if (!binderPresent()) {
             refresh()
             return
         }
@@ -823,13 +895,13 @@ class ShizukuBackend(private val ctx: Context) : Backend {
 
     /** Stable identity Store records alongside a Shizuku source before beginning a handoff. */
     fun currentConnectionGeneration(): Long {
-        val binder = service?.asBinder() ?: incompatibleService?.asBinder()
+        val binder = service.binderSafe() ?: incompatibleService.binderSafe()
             ?: releaseTerminationBinder ?: return 0L
         return binderGenerations[binder] ?: 0L
     }
 
     private fun trackServiceBinder(candidate: IHiLightService): Long? {
-        val binder = candidate.asBinder()
+        val binder = candidate.binderSafe() ?: return null
         binderGenerations[binder]?.let { return it }
 
         val generation = ++nextConnectionGeneration
@@ -894,8 +966,8 @@ class ShizukuBackend(private val ctx: Context) : Backend {
 
     /** Completes only when the primary and every unexpected candidate are proved dead. */
     private fun maybeCompleteExactServiceExit(): Boolean {
-        val primary = releaseTerminationBinder ?: incompatibleService?.asBinder()
-            ?: service?.asBinder() ?: return false
+        val primary = releaseTerminationBinder ?: incompatibleService.binderSafe()
+            ?: service.binderSafe() ?: return false
         if (untrackableCandidatePresent) return false
         if (!canCompleteTrackedShizukuExit(
                 primary,
@@ -920,8 +992,8 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             startupRemovalPending || connectionRemovalTombstone
         ) return
         val current = service ?: return
-        val binder = current.asBinder()
-        if (binder in confirmedDeadBinders || !binder.pingBinder()) return
+        val binder = current.binderSafe() ?: return
+        if (binder in confirmedDeadBinders || !binder.pingSafe()) return
         _unresolvedIncompatibleRenderer.value = false
         _state.value = State.CONNECTED
         onAvailabilityChanged?.invoke()
@@ -929,7 +1001,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
 
     private fun exactExitFor(binder: IBinder): ShizukuServiceExit {
         val raw = when {
-            incompatibleService?.asBinder() == binder -> incompatibleStatus
+            incompatibleService.binderSafe() == binder -> incompatibleStatus
             lastCompleteStatusBinder == binder -> lastCompleteStatus
             else -> null
         }
@@ -983,7 +1055,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         service = null
         incompatibleService = candidate
         incompatibleStatus = status?.let { JSONObject(it.toString()) }
-        if (lastCompleteStatusBinder != candidate.asBinder()) clearLastCompleteStatus()
+        if (lastCompleteStatusBinder != candidate.binderSafe()) clearLastCompleteStatus()
         _unresolvedIncompatibleRenderer.value = true
         lastError = null
         lastErrorRes = R.string.shizuku_error_renderer_incompatible
@@ -1004,7 +1076,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         rebindAfterExit: Boolean,
         normalExit: Boolean = false,
     ) {
-        val binder = candidate.asBinder()
+        val binder = candidate.binderSafe()
         val rawStatus = runCatching { JSONObject(candidate.status()) }.getOrNull()
         service = null
         incompatibleService = candidate
@@ -1053,7 +1125,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             service = null
             incompatibleService = current
             incompatibleStatus = lastCompleteStatus.takeIf {
-                lastCompleteStatusBinder == current.asBinder()
+                lastCompleteStatusBinder == current.binderSafe()
             }
             normalExitPending = true
             awaitingCompatibilityDisconnect = true
@@ -1081,14 +1153,18 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         _state.value = State.NOT_RUNNING
     }
 
-    private fun pushSafeIdleTo(candidate: IHiLightService, status: JSONObject?) {
+    private fun buildSafeIdleJson(status: JSONObject?): String {
         val lastRevision = maxOf(
             status?.optLong("receivedStateRevision", 0L) ?: 0L,
             status?.optLong("settledStateRevision", 0L) ?: 0L,
             status?.optLong("releasedStateRevision", 0L) ?: 0L,
         )
         val revision = if (lastRevision == Long.MAX_VALUE) lastRevision else lastRevision + 1L
-        val idle = Bridge.incompatibleRendererSafeIdleJson(revision)
+        return Bridge.incompatibleRendererSafeIdleJson(revision)
+    }
+
+    private fun pushSafeIdleTo(candidate: IHiLightService, status: JSONObject?) {
+        val idle = buildSafeIdleJson(status)
         pending = idle
         runCatching { candidate.setState(idle) }.onFailure {
             Log.w(TAG, "best-effort safe idle push failed", it)
@@ -1108,7 +1184,7 @@ class ShizukuBackend(private val ctx: Context) : Backend {
     }
 
     private fun requestDirectDestroy(candidate: IHiLightService) {
-        val binder = candidate.asBinder()
+        val binder = candidate.binderSafe() ?: return
         if (binder !in binderGenerations || binder in confirmedDeadBinders) return
         val attempts = directDestroyAttempts[binder] ?: 0
         if (attempts >= MAX_DIRECT_DESTROY_ATTEMPTS) return
@@ -1138,9 +1214,9 @@ class ShizukuBackend(private val ctx: Context) : Backend {
     }
 
     private fun quarantineUnexpectedCandidate(candidate: IHiLightService) {
-        val binder = candidate.asBinder()
+        val binder = candidate.binderSafe()
         trackServiceBinder(candidate)
-        quarantinedServices[binder] = candidate
+        if (binder != null) quarantinedServices[binder] = candidate
         _unresolvedIncompatibleRenderer.value = true
         _state.value = State.FAILED
         pushSafeIdleTo(candidate, null)
@@ -1152,17 +1228,22 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         reconnect.cancel()
         cancelConnectionTimeouts()
         connectionAttemptActive = false
+        lastError = null
+        lastErrorRes = R.string.shizuku_error_stopped
+        _stoppedNotice.value = true
 
         if (releaseTerminationBinder != null) {
             _state.value = State.FAILED
             (service ?: incompatibleService)?.let { requestDirectDestroy(it) }
+            onAvailabilityChanged?.invoke()
             return
         }
 
         val candidate = service ?: incompatibleService
         if (candidate != null) {
+            val candidateBinder = candidate.binderSafe()
             val snapshot = if (service != null) {
-                lastCompleteStatus.takeIf { lastCompleteStatusBinder == candidate.asBinder() }
+                lastCompleteStatus.takeIf { lastCompleteStatusBinder == candidateBinder }
             } else {
                 incompatibleStatus
             }
@@ -1176,11 +1257,18 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             _unresolvedIncompatibleRenderer.value = true
             _state.value = State.FAILED
             Log.w(TAG, "Shizuku manager died; retaining and directly destroying service binder")
-            pushSafeIdleTo(candidate, snapshot)
+            val idle = buildSafeIdleJson(snapshot)
+            pending = idle
             onAvailabilityChanged?.invoke()
             main.removeCallbacks(compatibilityRemovalTimeout)
             main.postDelayed(compatibilityRemovalTimeout, REMOVE_CONFIRM_TIMEOUT_MS)
-            requestDirectDestroy(candidate)
+            // Release LEDs and destroy the user-service off the main thread so a dying binder never stalls UI.
+            Thread({
+                runCatching { candidate.setState(idle) }.onFailure {
+                    Log.w(TAG, "best-effort safe idle push on manager death failed", it)
+                }
+                main.post { runCatching { requestDirectDestroy(candidate) } }
+            }, "hilight-shizuku-death-release").apply { isDaemon = true }.start()
             return
         }
 
@@ -1199,8 +1287,8 @@ class ShizukuBackend(private val ctx: Context) : Backend {
         connectionRemovalTombstone = true
         clearConnectionAttemptState()
         main.removeCallbacks(compatibilityRemovalTimeout)
-        if (service?.asBinder() == binder) service = null
-        if (incompatibleService?.asBinder() == binder) {
+        if (service.binderSafe() == binder) service = null
+        if (incompatibleService.binderSafe() == binder) {
             incompatibleService = null
             incompatibleStatus = null
         }
@@ -1350,8 +1438,8 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             return
         }
         val current = status()
-        val binder = service?.asBinder()
-        if (binder == null || !binder.pingBinder() || source.owner != "shizuku" ||
+        val binder = service.binderSafe()
+        if (!binder.pingSafe() || source.owner != "shizuku" ||
             source.pid <= 0 ||
             current.pid != source.pid || !current.provesReleasedRevision(revision)
         ) {
@@ -1392,8 +1480,8 @@ class ShizukuBackend(private val ctx: Context) : Backend {
             return
         }
         val current = status()
-        val binder = service?.asBinder()
-        if (binder == null || !binder.pingBinder() || source.owner != "shizuku" ||
+        val binder = service.binderSafe()
+        if (!binder.pingSafe() || source.owner != "shizuku" ||
             source.pid <= 0 ||
             current.pid != source.pid || !current.blackClearUnreleasedFatal
         ) {
@@ -1507,7 +1595,21 @@ class ShizukuBackend(private val ctx: Context) : Backend {
      */
     fun pushMusicFrame(colors: IntArray): Boolean {
         val s = service ?: return false
-        return runCatching { s.pushMusicFrame(colors) }.isSuccess
+        return try {
+            s.pushMusicFrame(colors)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "pushMusicFrame failed", t)
+            if (isShizukuDisconnectError(t)) {
+                main.post {
+                    runCatching {
+                        if (!binderPresent()) handleManagerBinderDeath()
+                        else if (service === s) refresh()
+                    }
+                }
+            }
+            false
+        }
     }
 
     /**
@@ -1528,12 +1630,16 @@ class ShizukuBackend(private val ctx: Context) : Backend {
     override fun push(json: String) {
         pending = json
         val s = service ?: return
-        runCatching { s.setState(json) }.onFailure {
-            Log.w(TAG, "setState failed", it)
+        runCatching { s.setState(json) }.onFailure { t ->
+            Log.w(TAG, "setState failed", t)
+            if (!binderPresent()) {
+                handleManagerBinderDeath()
+                return
+            }
             service = null
             incompatibleService = s
             incompatibleStatus = lastCompleteStatus.takeIf {
-                lastCompleteStatusBinder == s.asBinder()
+                lastCompleteStatusBinder == s.binderSafe()
             }
             awaitingCompatibilityDisconnect = true
             rebindAfterCompatibilityDisconnect = true
@@ -1546,8 +1652,8 @@ class ShizukuBackend(private val ctx: Context) : Backend {
 
     override fun status(): HelperStatus {
         val s = service ?: incompatibleService ?: return HelperStatus(alive = false)
-        val binder = s.asBinder()
-        val binderAlive = binder.pingBinder()
+        val binder = s.binderSafe() ?: return HelperStatus(alive = false, owner = "shizuku")
+        val binderAlive = binder.pingSafe()
         val read = statusRead.run(binder) { s.status() }
             ?: return lateStatus(s, binder, binderAlive)
         val liveStatus = read.mapCatching { JSONObject(it) }.getOrNull()

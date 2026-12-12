@@ -86,6 +86,7 @@ enum class MusicStopReason(@StringRes val labelRes: Int) {
     MASTER_OFF(R.string.music_stop_master_off),
     SERVICE_GONE(R.string.music_stop_service_gone),
     THERMAL(R.string.music_stop_thermal),
+    SHIZUKU_DISCONNECTED(R.string.music_stop_shizuku_disconnected),
 }
 
 enum class ThermalAction { NORMAL, DIM_HALF, STOP }

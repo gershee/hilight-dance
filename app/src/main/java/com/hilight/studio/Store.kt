@@ -616,30 +616,36 @@ class Store private constructor(private val app: Context) {
         // after a loss the ADB helper needs to be told to take over.
         shizuku.onAvailabilityChanged = {
             main.post {
-                if (shizuku.state.value == ShizukuBackend.State.CONNECTED) {
-                    Log.i(TAG, "shizuku binder back / renderer connected")
-                }
-                if (shizuku.unresolvedIncompatibleRenderer.value) {
-                    holdForUnresolvedIncompatibleShizuku()
-                } else if (!resumeLifecycleIfPossible()) {
-                    if (_enabled.value && root.state.value == RootBackend.State.AVAILABLE) {
-                        incompatibleShizukuFenceRevision = null
-                        beginRootStart()
-                    } else {
-                        incompatibleShizukuFenceRevision = null
-                        pushCurrent(arm = false)
+                runCatching {
+                    if (shizuku.state.value == ShizukuBackend.State.CONNECTED) {
+                        Log.i(TAG, "shizuku binder back / renderer connected")
                     }
-                }
-                updateShizukuRecoveryNotice()
-                maybeOfferMusicResume()
-                HiLightTile.refresh(app)
+                    if (shizuku.unresolvedIncompatibleRenderer.value) {
+                        holdForUnresolvedIncompatibleShizuku()
+                    } else if (!resumeLifecycleIfPossible()) {
+                        if (_enabled.value && root.state.value == RootBackend.State.AVAILABLE) {
+                            incompatibleShizukuFenceRevision = null
+                            beginRootStart()
+                        } else {
+                            incompatibleShizukuFenceRevision = null
+                            pushCurrent(arm = false)
+                        }
+                    }
+                    checkMusicShizukuLoss()
+                    updateShizukuRecoveryNotice()
+                    maybeOfferMusicResume()
+                    HiLightTile.refresh(app)
+                }.onFailure { Log.w(TAG, "shizuku availability handler failed", it) }
             }
         }
         shizuku.onConfirmedServiceExit = { exit ->
             main.post {
-                handleConfirmedShizukuExit(exit)
-                updateShizukuRecoveryNotice()
-                HiLightTile.refresh(app)
+                runCatching {
+                    handleConfirmedShizukuExit(exit)
+                    checkMusicShizukuLoss()
+                    updateShizukuRecoveryNotice()
+                    HiLightTile.refresh(app)
+                }.onFailure { Log.w(TAG, "shizuku exit handler failed", it) }
             }
         }
         root.onStateChanged = {
@@ -719,6 +725,9 @@ class Store private constructor(private val app: Context) {
      */
     fun disconnectShizuku() {
         shizukuRecovery.forgetConnection()
+        if (_musicActive.value && drivingTransport == Transport.SHIZUKU) {
+            stopMusic(MusicStopReason.SHIZUKU_DISCONNECTED)
+        }
         if (handoffTarget != null) {
             if (handoffSource == Transport.SHIZUKU &&
                 handoffSourceStatus?.rendererStale == true
@@ -779,6 +788,26 @@ class Store private constructor(private val app: Context) {
     fun setNotifyShizukuLoss(enabled: Boolean) {
         shizukuRecovery.setEnabled(enabled)
         refreshStatus()
+    }
+
+    fun reconnectShizuku() {
+        runCatching {
+            shizuku.refresh()
+            refreshStatus()
+        }.onFailure { Log.w(TAG, "reconnectShizuku failed", it) }
+    }
+
+    private fun checkMusicShizukuLoss() {
+        if (shouldStopMusicOnShizukuLoss(
+                musicActive = _musicActive.value,
+                drivingTransport = drivingTransport,
+                activeTransport = _activeTransport.value,
+                shizukuState = shizuku.state.value,
+                rendererConnected = isRendererConnectedForUi(_status.value),
+            )
+        ) {
+            stopMusic(MusicStopReason.SHIZUKU_DISCONNECTED)
+        }
     }
 
     // ------------------------------------------------------------------ mutations
@@ -1602,18 +1631,22 @@ class Store private constructor(private val app: Context) {
      */
     internal fun pushMusicFrame(colors: IntArray): MusicLink.Result {
         if (!_musicActive.value) return MusicLink.Result.INACTIVE
-        return when (drivingTransport) {
-            Transport.SHIZUKU -> {
-                musicLink.close()
-                if (shizuku.pushMusicFrame(colors)) MusicLink.Result.OK_SHIZUKU
-                else MusicLink.Result.FAILED
+        return runCatching {
+            when (drivingTransport) {
+                Transport.SHIZUKU -> {
+                    musicLink.close()
+                    if (shizuku.pushMusicFrame(colors)) MusicLink.Result.OK_SHIZUKU
+                    else MusicLink.Result.FAILED
+                }
+                Transport.ADB, Transport.ROOT -> musicLink.push(colors)
+                else -> {
+                    musicLink.close()
+                    MusicLink.Result.NO_RENDERER
+                }
             }
-            Transport.ADB, Transport.ROOT -> musicLink.push(colors)
-            else -> {
-                musicLink.close()
-                MusicLink.Result.NO_RENDERER
-            }
-        }
+        }.onFailure {
+            Log.w(TAG, "pushMusicFrame failed unexpectedly", it)
+        }.getOrDefault(MusicLink.Result.FAILED)
     }
 
     // ------------------------------------------------------------------ light output

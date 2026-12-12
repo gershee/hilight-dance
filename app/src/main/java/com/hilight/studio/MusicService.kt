@@ -74,8 +74,10 @@ class MusicService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val projectionCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
-        val projectionData: Intent? = intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        val projectionCode = runCatching { intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0 }.getOrDefault(0)
+        val projectionData: Intent? = runCatching {
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        }.getOrNull()
         val withProjection = projectionData != null && projectionCode == android.app.Activity.RESULT_OK
         val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
             (if (withProjection || projection != null) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
@@ -85,33 +87,37 @@ class MusicService : Service() {
             // ForegroundServiceStartNotAllowedException / SecurityException: started from the
             // background without a visible activity. MusicLaunchActivity exists to avoid this.
             Log.w(TAG, "startForeground failed", t)
-            store.stopMusic(MusicStopReason.CAPTURE_FAILED)
+            runCatching { store.stopMusic(MusicStopReason.CAPTURE_FAILED) }
             stopSelf()
             return START_NOT_STICKY
         }
         if (withProjection) {
             val mpm = getSystemService(MediaProjectionManager::class.java)
-            val p = runCatching { mpm.getMediaProjection(projectionCode, projectionData) }
-                .onFailure { Log.w(TAG, "getMediaProjection failed", it) }
-                .getOrNull()
+            val p = if (mpm != null) {
+                runCatching { mpm.getMediaProjection(projectionCode, projectionData) }
+                    .onFailure { Log.w(TAG, "getMediaProjection failed", it) }
+                    .getOrNull()
+            } else null
             if (p != null) {
-                projection?.stop()
-                p.registerCallback(object : MediaProjection.Callback() {
-                    override fun onStop() {
-                        Log.i(TAG, "media projection stopped by the system or user")
-                        projection = null
-                        configuredSource = null
-                        runCatching {
-                            startForeground(
-                                NOTIFICATION_ID,
-                                notification(),
-                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-                            )
-                        }.onFailure {
-                            Log.w(TAG, "could not drop mediaProjection foreground service type", it)
+                runCatching { projection?.stop() }
+                runCatching {
+                    p.registerCallback(object : MediaProjection.Callback() {
+                        override fun onStop() {
+                            Log.i(TAG, "media projection stopped by the system or user")
+                            projection = null
+                            configuredSource = null
+                            runCatching {
+                                startForeground(
+                                    NOTIFICATION_ID,
+                                    notification(),
+                                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                                )
+                            }.onFailure {
+                                Log.w(TAG, "could not drop mediaProjection foreground service type", it)
+                            }
                         }
-                    }
-                }, main)
+                    }, main)
+                }.onFailure { Log.w(TAG, "registerCallback failed", it) }
                 projection = p
                 // Force the loop to rebuild the phone input around the new projection.
                 configuredSource = null
@@ -120,7 +126,8 @@ class MusicService : Service() {
         }
         if (media == null) {
             // Only while a session runs: track changes and artwork colours, never stored.
-            media = MusicMedia(this, trackState).also { it.start() }
+            runCatching { media = MusicMedia(this, trackState).also { it.start() } }
+                .onFailure { Log.w(TAG, "could not start MusicMedia", it) }
         }
         if (registerThermalGuard()) {
             // Device already SEVERE or worse before loop starts.
@@ -128,23 +135,35 @@ class MusicService : Service() {
         }
         if (loop == null) {
             stopping = false
-            loop = Thread(::runLoop, "hilight-music").also { it.start() }
+            runCatching {
+                loop = Thread(::runLoop, "hilight-music").also { it.start() }
+            }.onFailure {
+                Log.w(TAG, "could not start music thread", it)
+                runCatching { store.stopMusic(MusicStopReason.CAPTURE_FAILED) }
+                stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "foreground service timeout (startId=$startId type=$fgsType); stopping cleanly")
+        runCatching { stop(MusicStopReason.SERVICE_GONE) }
+        runCatching { stopSelf() }
+    }
+
     override fun onDestroy() {
         stopping = true
-        unregisterThermalGuard()
-        loop?.join(1_000)
+        runCatching { unregisterThermalGuard() }
+        runCatching { loop?.join(1_000) }
         loop = null
-        media?.stop()
+        runCatching { media?.stop() }
         media = null
-        releaseInputs()
+        runCatching { releaseInputs() }
         projection?.let { p -> runCatching { p.stop() } }
         projection = null
-        store.closeMusicLinkAfterServiceStop()
-        store.onMusicServiceGone()
+        runCatching { store.closeMusicLinkAfterServiceStop() }
+        runCatching { store.onMusicServiceGone() }
         Log.i(TAG, "service destroyed")
         super.onDestroy()
     }
@@ -334,7 +353,7 @@ class MusicService : Service() {
             // shutting down
         } catch (t: Throwable) {
             Log.w(TAG, "music loop failed", t)
-            stop(MusicStopReason.CAPTURE_FAILED)
+            runCatching { stop(MusicStopReason.CAPTURE_FAILED) }
         } finally {
             Log.i(TAG, "loop ended after $frames frames ($okFrames delivered, last ${lastResult.code})")
         }
@@ -513,7 +532,7 @@ class MusicService : Service() {
 
     private fun notification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
+        nm?.createNotificationChannel(
             NotificationChannel(
                 CHANNEL,
                 getString(R.string.music_channel_name),

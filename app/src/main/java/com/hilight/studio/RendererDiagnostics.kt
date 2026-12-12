@@ -207,7 +207,7 @@ object RendererDiagnostics {
     private val CLEAR_CYCLE_SOURCES = setOf("automatic", "manual")
     private val SHIZUKU_PERMISSIONS = setOf("granted", "denied", "unavailable", "unknown")
     private val SHIZUKU_ERRORS =
-        setOf("none", "too_old", "dead_binder", "renderer_incompatible", "not_attached", "other")
+        setOf("none", "too_old", "dead_binder", "renderer_incompatible", "not_attached", "stopped", "other")
     private val SUPPRESSIONS = Suppression.entries.mapTo(mutableSetOf("none")) {
         it.name.lowercase(Locale.ROOT)
     }

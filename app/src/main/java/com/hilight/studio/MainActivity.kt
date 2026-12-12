@@ -13,6 +13,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -132,6 +133,8 @@ private fun App(store: Store, startInSetup: Boolean = false, startInMusic: Boole
     val tab = Tab.entries[tabIndex.coerceIn(0, Tab.entries.lastIndex)]
     val status by store.status.collectAsStateWithLifecycle()
     val active by store.activeTransport.collectAsStateWithLifecycle()
+    val transport by store.transport.collectAsStateWithLifecycle()
+    val shizukuStoppedNotice by store.shizuku.stoppedNotice.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
     val scrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior()
 
@@ -166,18 +169,31 @@ private fun App(store: Store, startInSetup: Boolean = false, startInMusic: Boole
                 },
                 actions = {
                     val rendererConnected = store.isRendererConnectedForUi(status)
+                    val shizukuStopped = !rendererConnected && shizukuStoppedNotice &&
+                        transport != Transport.ADB
                     LivePill(
-                        text = if (rendererConnected) {
-                            stringResource(
+                        text = when {
+                            rendererConnected -> stringResource(
                                 R.string.main_connected_pill,
                                 status.ledCount,
                                 stringResource(active.labelRes),
                             )
-                        } else {
-                            stringResource(R.string.main_not_connected)
+                            shizukuStopped -> stringResource(R.string.main_shizuku_stopped_pill)
+                            else -> stringResource(R.string.main_not_connected)
                         },
                         ok = rendererConnected,
-                        modifier = Modifier.padding(end = 16.dp),
+                        modifier = Modifier
+                            .padding(end = 16.dp)
+                            .then(
+                                if (shizukuStopped) {
+                                    Modifier.clickable {
+                                        store.reconnectShizuku()
+                                        tabIndex = Tab.SETUP.ordinal
+                                    }
+                                } else {
+                                    Modifier
+                                }
+                            ),
                     )
                 },
                 scrollBehavior = scrollBehavior,

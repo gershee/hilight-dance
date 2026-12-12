@@ -105,10 +105,13 @@ fun LiveScreen(store: Store, onOpenSetup: () -> Unit = {}) {
     val rules by store.rules.collectAsStateWithLifecycle()
     val suppression by store.suppression.collectAsStateWithLifecycle()
     val previewLook by store.previewLook.collectAsStateWithLifecycle()
+    val transport by store.transport.collectAsStateWithLifecycle()
+    val shizukuStoppedNotice by store.shizuku.stoppedNotice.collectAsStateWithLifecycle()
 
     // Testers saw "HiLight · <look>" with nothing lit. The headline now says when no renderer is
     // connected, or a guard is holding the array dark, instead of following the switch alone.
     val connected = store.isRendererConnectedForUi(status)
+    val shizukuStopped = !connected && shizukuStoppedNotice && transport != Transport.ADB
     val profile = rememberDeviceProfile()
     // A real model name is not translated; only the fallback profile has a resource to read.
     val modelName = profile.labelRes?.let { stringResource(it) } ?: profile.label
@@ -127,11 +130,12 @@ fun LiveScreen(store: Store, onOpenSetup: () -> Unit = {}) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val notConnected = profile.hasHiLight && enabled && !connected
+            val notConnected = profile.hasHiLight && !connected && (enabled || shizukuStopped)
             val openSetupLabel = stringResource(R.string.live_status_open_setup)
             Text(
                 when {
                     !profile.hasHiLight -> stringResource(R.string.live_status_unavailable)
+                    !connected && shizukuStopped -> stringResource(R.string.shizuku_error_stopped)
                     notConnected -> stringResource(R.string.live_status_not_connected)
                     previewLook != null -> stringResource(
                         R.string.live_status_testing,
@@ -160,7 +164,10 @@ fun LiveScreen(store: Store, onOpenSetup: () -> Unit = {}) {
                             Modifier.clickable(
                                 onClickLabel = openSetupLabel,
                                 role = Role.Button,
-                                onClick = onOpenSetup,
+                                onClick = {
+                                    if (shizukuStopped) store.reconnectShizuku()
+                                    onOpenSetup()
+                                },
                             )
                         } else {
                             Modifier

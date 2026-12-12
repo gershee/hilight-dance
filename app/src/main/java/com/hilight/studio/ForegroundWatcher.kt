@@ -49,21 +49,25 @@ class ForegroundWatcher : Service() {
 
     private val tick = object : Runnable {
         override fun run() {
-            if (!plan.trackForegroundApps) return
-            val pkg = currentForegroundPackage()
-            if (forceRefresh || pkg != lastPkg) {
-                forceRefresh = false
-                lastPkg = pkg
-                // Store is a main-thread object: every other caller mutates it from there, and its
-                // override field and file writes are not synchronized.
-                main.post {
-                    if (!stopped) {
-                        val rule = pkg?.let { store.ruleFor(it, Trigger.FOREGROUND) }
-                        store.setForegroundOverride(pkg?.takeIf { rule != null }, rule)
+            if (stopped || !plan.trackForegroundApps) return
+            runCatching {
+                val pkg = currentForegroundPackage()
+                if (forceRefresh || pkg != lastPkg) {
+                    forceRefresh = false
+                    lastPkg = pkg
+                    // Store is a main-thread object: every other caller mutates it from there, and its
+                    // override field and file writes are not synchronized.
+                    main.post {
+                        if (!stopped) {
+                            val rule = pkg?.let { store.ruleFor(it, Trigger.FOREGROUND) }
+                            store.setForegroundOverride(pkg?.takeIf { rule != null }, rule)
+                        }
                     }
                 }
+            }.onFailure {
+                Log.w("HiLightForeground", "foreground poll failed", it)
             }
-            if (plan.trackForegroundApps) handler.postDelayed(this, POLL_MS)
+            if (!stopped && plan.trackForegroundApps) handler.postDelayed(this, POLL_MS)
         }
     }
 
@@ -78,18 +82,31 @@ class ForegroundWatcher : Service() {
                 if (!stopped) store.updateFaceDownSensorState(state, sampleElapsedMs)
             }
         }
-        startForeground(NOTIFICATION_ID, notification(plan))
+        runCatching {
+            startForeground(NOTIFICATION_ID, notification(plan))
+        }.onFailure {
+            Log.w("HiLightForeground", "startForeground failed in onCreate", it)
+            stopSelf()
+        }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w("HiLightForeground", "foreground watcher timeout (startId=$startId type=$fgsType); stopping")
+        stopped = true
+        runCatching { stopSelf() }
     }
 
     override fun onDestroy() {
         stopped = true
         // The listener is registered on this looper, so unregister it before asking the thread to quit.
-        faceDownTracker.stop()
-        handler.removeCallbacksAndMessages(null)
-        thread.quitSafely()
+        if (::faceDownTracker.isInitialized) runCatching { faceDownTracker.stop() }
+        if (::handler.isInitialized) handler.removeCallbacksAndMessages(null)
+        if (::thread.isInitialized) runCatching { thread.quitSafely() }
         main.post {
-            store.setForegroundOverride(null, null)
-            store.updateFaceDownSensorState(FaceDownState.INACTIVE, 0L)
+            runCatching {
+                store.setForegroundOverride(null, null)
+                store.updateFaceDownSensorState(FaceDownState.INACTIVE, 0L)
+            }
         }
         super.onDestroy()
     }
@@ -106,7 +123,13 @@ class ForegroundWatcher : Service() {
     private fun applyPlan(next: ForegroundWatchPlan) {
         val prior = plan
         plan = next
-        startForeground(NOTIFICATION_ID, notification(next))
+        runCatching {
+            startForeground(NOTIFICATION_ID, notification(next))
+        }.onFailure {
+            Log.w("HiLightForeground", "startForeground failed in applyPlan", it)
+            stopSelf()
+            return
+        }
 
         // syncRunning also calls start when the service already exists. Re-evaluate the same package
         // so enabling or editing its rule cannot be ignored just because the app did not change.
@@ -125,12 +148,13 @@ class ForegroundWatcher : Service() {
             handler.post {
                 if (stopped) return@post
                 if (plan.trackFaceDown) {
-                    faceDownTracker.start()
+                    runCatching { faceDownTracker.start() }
+                        .onFailure { Log.w("HiLightForeground", "faceDownTracker start failed", it) }
                     // Close the tiny race where teardown began after the check above but while
                     // SensorManager was registering the listener.
-                    if (stopped) faceDownTracker.stop()
+                    if (stopped) runCatching { faceDownTracker.stop() }
                 } else {
-                    faceDownTracker.stop()
+                    runCatching { faceDownTracker.stop() }
                     main.post {
                         if (!stopped) {
                             store.updateFaceDownSensorState(FaceDownState.INACTIVE, 0L)
@@ -175,7 +199,7 @@ class ForegroundWatcher : Service() {
         // A Service has no composition, so getString rather than stringResource. CHANNEL is the id
         // the notification is registered under and is never read by a person; the name beside it is
         // the label shown in the system notification settings, so that one is translated.
-        nm.createNotificationChannel(
+        nm?.createNotificationChannel(
             NotificationChannel(
                 CHANNEL,
                 getString(R.string.service_watcher_channel_name),
