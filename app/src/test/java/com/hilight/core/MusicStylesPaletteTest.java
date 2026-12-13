@@ -233,6 +233,80 @@ public final class MusicStylesPaletteTest {
         }
     }
 
+    @Test
+    public void allStylesAndAllColorSourcesFadeToBlackWithinTwoAndThreeSecondsOfSilence() {
+        int black = 0xFF000000;
+        int[] modes = {
+                MusicStyles.COLOR_RAINBOW,
+                MusicStyles.COLOR_SINGLE,
+                MusicStyles.COLOR_PALETTE, // with album palette
+                MusicStyles.COLOR_PALETTE, // null palette (rainbow fallback)
+                MusicStyles.COLOR_PALETTE  // album palette cleared to null at silence onset
+        };
+        String[] modeLabels = {
+                "rainbow", "single", "album-palette", "album-null-fallback", "album-cleared-on-silence"
+        };
+
+        double[] full = new double[MusicAnalyzer.BANDS];
+        Arrays.fill(full, 1.0);
+        MusicAnalyzer.Snapshot init = MusicAnalyzer.Snapshot.of(full, 0L, 0.0, 120.0, false);
+        MusicAnalyzer.Snapshot beat = MusicAnalyzer.Snapshot.of(full, 1L, 1.0, 120.0, false);
+        MusicAnalyzer.Snapshot silence = MusicAnalyzer.Snapshot.silence();
+        MusicAnalyzer.Snapshot silentWithResidualLevels =
+                MusicAnalyzer.Snapshot.of(full, 1L, 1.0, 120.0, true);
+
+        for (String style : ALL_STYLES) {
+            for (int m = 0; m < modes.length; m++) {
+                for (boolean useResidualSilent : new boolean[]{false, true}) {
+                    for (long stepMs : new long[]{33L, 200L}) {
+                        MusicStyles styles = new MusicStyles();
+                        if (m == 2 || m == 4) {
+                            styles.setPalette(new int[]{0xFFFF0000, 0xFF00FF00, 0xFF0000FF});
+                        } else {
+                            styles.setPalette(null);
+                        }
+                        styles.frame(style, init, 0L, 8, modes[m], 0xFF7C4DFF);
+                        styles.frame(style, beat, 33L, 8, modes[m], 0xFF7C4DFF);
+
+                        if (m == 4) {
+                            // Simulates track stopping / MusicMedia clearing palette as silence begins.
+                            styles.setPalette(null);
+                        }
+
+                        MusicAnalyzer.Snapshot silSnap =
+                                useResidualSilent ? silentWithResidualLevels : silence;
+                        long t = 33L;
+                        int[] frameAt2s = null;
+                        int[] frameAt3s = null;
+                        while (t < 3_033L) {
+                            t += stepMs;
+                            int[] f = styles.frame(style, silSnap, t, 8, modes[m], 0xFF7C4DFF);
+                            if (frameAt2s == null && t - 33L >= 2_000L) {
+                                frameAt2s = f;
+                            }
+                            if (t - 33L >= 3_000L) {
+                                frameAt3s = f;
+                            }
+                        }
+
+                        for (int i = 0; i < 8; i++) {
+                            assertEquals(
+                                    style + " / " + modeLabels[m] + " (step=" + stepMs
+                                            + ", residual=" + useResidualSilent + ") LED " + i
+                                            + " must be black by 2 s",
+                                    black, frameAt2s[i]);
+                            assertEquals(
+                                    style + " / " + modeLabels[m] + " (step=" + stepMs
+                                            + ", residual=" + useResidualSilent + ") LED " + i
+                                            + " must be black at 3 s",
+                                    black, frameAt3s[i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private static long rgbDistanceSum(int[] a, int[] b) {
         long sum = 0L;
         for (int i = 0; i < a.length; i++) {

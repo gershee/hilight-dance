@@ -208,10 +208,15 @@ class MusicService : Service() {
         val audio = getSystemService(AudioManager::class.java)
         var rebuildAllPending = false
         var visualizerWatchdogTrips = 0
+        var prevFrameStart = t0
+        var staleDataLogged = false
+        var phoneGatedLogged = false
 
         try {
             while (!stopping) {
                 val frameStart = SystemClock.elapsedRealtime()
+                val loopDtMs = (frameStart - prevFrameStart).coerceIn(1L, 500L)
+                prevFrameStart = frameStart
                 val settings = store.music.value
 
                 if (configuredSource != settings.source ||
@@ -236,6 +241,7 @@ class MusicService : Service() {
                         break
                     }
                     current = null
+                    staleDataLogged = false
                 }
                 if (!started) {
                     started = true
@@ -293,8 +299,48 @@ class MusicService : Service() {
                     it.analyzer.setSensitivity(settings.sensitivity.toDouble())
                     it.analyzer.setSmoothing(settings.smoothing.toDouble())
                 }
-                current = pickInput(settings.source, current)
-                val snap = current?.analyzer?.snapshot() ?: MusicAnalyzer.Snapshot.silence()
+                var anyStale = false
+                listOfNotNull(mic, phone).forEach { cap ->
+                    if (recovery.isDataStale(frameStart, cap.isAlive, cap.lastDataMs, cap.startedMs)) {
+                        cap.analyzer.pushSilence(loopDtMs)
+                        anyStale = true
+                    }
+                }
+                if (anyStale) {
+                    if (!staleDataLogged) {
+                        staleDataLogged = true
+                        AppLog.i(
+                            TAG,
+                            "capture data stale (>${MusicInputRecovery.ANALYZER_STALE_MS}ms); " +
+                                "decaying analyzer to silence",
+                        )
+                    }
+                } else {
+                    staleDataLogged = false
+                }
+
+                val phoneInactiveSilent = phone != null &&
+                    recovery.isPhoneInactiveSilent(frameStart, audio?.isMusicActive)
+                if (phoneInactiveSilent) {
+                    if (!phoneGatedLogged) {
+                        phoneGatedLogged = true
+                        phone?.analyzer?.reset()
+                        AppLog.i(
+                            TAG,
+                            "phone audio inactive (>=${MusicInputRecovery.PHONE_INACTIVE_SILENCE_MS}ms); " +
+                                "gating phone input to silence",
+                        )
+                    }
+                } else {
+                    phoneGatedLogged = false
+                }
+
+                current = pickInput(settings.source, current, phoneGatedSilent = phoneInactiveSilent)
+                val snap = if (phoneInactiveSilent && current === phone) {
+                    MusicAnalyzer.Snapshot.silence()
+                } else {
+                    current?.analyzer?.snapshot() ?: MusicAnalyzer.Snapshot.silence()
+                }
 
                 val now = SystemClock.elapsedRealtime()
                 val cur = current

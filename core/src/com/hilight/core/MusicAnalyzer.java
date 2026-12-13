@@ -44,6 +44,9 @@ public final class MusicAnalyzer {
     private static final double MAX_IOI_MS = 1500.0;
     private static final double DEFAULT_BPM = 120.0;
     private static final long DEFAULT_VISUALIZER_STEP_MS = 20L;
+    private static final long SILENCE_STEP_CHUNK_MS = DEFAULT_VISUALIZER_STEP_MS;
+    private static final long MAX_SILENCE_STEP_MS = 60_000L;
+    private static final double[] ZERO_MAGS = new double[FFT_SIZE / 2 + 1];
     private static final int MAX_IOI_HISTORY = 8;
 
     /**
@@ -343,14 +346,33 @@ public final class MusicAnalyzer {
             visualizerMags[k] = Math.hypot(re, im) / scale;
         }
 
+        // Exclude DC (k=0) and Nyquist (k=half) so an idle-mix DC offset never defeats silence gating.
         double sumSq = 0.0;
-        for (int k = 0; k < bins; k++) {
+        int audioBins = Math.max(0, half - 1);
+        for (int k = 1; k < half; k++) {
             double m = visualizerMags[k];
             sumSq += m * m;
         }
-        double magRms = Math.sqrt(sumSq / bins);
+        double magRms = audioBins > 0 ? Math.sqrt(sumSq / audioBins) : 0.0;
         double binHz = (samplingRateMilliHz / 1000.0) / n;
         analyze(visualizerMags, binHz, magRms, (double) stepMs, VISUALIZER_SILENCE_RMS);
+    }
+
+    /**
+     * Advances analysis by {@code stepMs} of zero-energy silence so stale captures decay cleanly
+     * instead of holding their last active levels indefinitely when callbacks or PCM reads stop.
+     */
+    public synchronized void pushSilence(long stepMs) {
+        if (stepMs <= 0L || !hasFrame) {
+            return;
+        }
+        long remaining = Math.min(stepMs, MAX_SILENCE_STEP_MS);
+        double binHz = (double) sampleRate / FFT_SIZE;
+        while (remaining > 0L) {
+            long chunk = Math.min(SILENCE_STEP_CHUNK_MS, remaining);
+            analyze(ZERO_MAGS, binHz, 0.0, (double) chunk, SILENCE_RMS);
+            remaining -= chunk;
+        }
     }
 
     /** Returns an immutable snapshot of the current analysis state. */

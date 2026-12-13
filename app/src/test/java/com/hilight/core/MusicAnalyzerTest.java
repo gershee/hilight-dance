@@ -230,6 +230,69 @@ public final class MusicAnalyzerTest {
     }
 
     @Test
+    public void dcOnlyVisualizerFftIsGatedAsSilence() {
+        MusicAnalyzer analyzer = new MusicAnalyzer(SAMPLE_RATE);
+        int n = 1024;
+        int samplingRateMilliHz = 44_100_000;
+        byte[] fft = new byte[n];
+        // DC and Nyquist bins only (indices 0 and 1); all audio bins k = 1..half-1 are zero.
+        fft[0] = (byte) 64;
+        fft[1] = (byte) 64;
+
+        for (int frame = 0; frame < 30; frame++) {
+            analyzer.pushVisualizerFft(fft, samplingRateMilliHz, 20L);
+        }
+
+        MusicAnalyzer.Snapshot snap = analyzer.snapshot();
+        assertTrue("DC-only Visualizer FFT must be gated as silence", snap.silent);
+        for (int b = 0; b < MusicAnalyzer.BANDS; b++) {
+            assertEquals("band " + b + " should be 0.0 on DC-only FFT", 0.0, snap.level(b), 1e-6);
+        }
+    }
+
+    @Test
+    public void pushSilenceDecaysFrozenSnapshotToSilenceWhenCallbacksStop() {
+        // 1) PCM capture whose read loop stopped mid-song: incremental pushSilence(33) decays to silence.
+        MusicAnalyzer pcm = new MusicAnalyzer(SAMPLE_RATE);
+        pushInChunks(pcm, sinePcm(1000.0, 0.5, 1.0));
+        assertFalse(pcm.snapshot().silent);
+
+        for (int i = 0; i < 46; i++) { // 46 * 33 ms = 1518 ms
+            pcm.pushSilence(33L);
+        }
+        MusicAnalyzer.Snapshot pcmAfter = pcm.snapshot();
+        assertTrue("PCM analyzer should be silent after pushSilence", pcmAfter.silent);
+        assertTrue("expected silentForMs >= 1500, got " + pcmAfter.silentForMs,
+                pcmAfter.silentForMs >= 1500L);
+        assertEquals(0.0, pcmAfter.loudness, 1e-9);
+        for (int b = 0; b < MusicAnalyzer.BANDS; b++) {
+            assertTrue("band " + b + " should decay below 0.01, got " + pcmAfter.level(b),
+                    pcmAfter.level(b) < 0.01);
+        }
+
+        // 2) Visualizer capture whose callbacks stopped: single pushSilence(1500) also decays cleanly.
+        MusicAnalyzer vis = new MusicAnalyzer(SAMPLE_RATE);
+        int n = 1024;
+        byte[] fft = new byte[n];
+        for (int k = 1; k < (n >> 1); k++) {
+            fft[2 * k] = 40;
+        }
+        for (int i = 0; i < 20; i++) {
+            vis.pushVisualizerFft(fft, 44_100_000, 20L);
+        }
+        assertFalse(vis.snapshot().silent);
+
+        vis.pushSilence(1500L);
+        MusicAnalyzer.Snapshot visAfter = vis.snapshot();
+        assertTrue("Visualizer analyzer should be silent after pushSilence", visAfter.silent);
+        assertEquals(0.0, visAfter.loudness, 1e-9);
+        for (int b = 0; b < MusicAnalyzer.BANDS; b++) {
+            assertTrue("vis band " + b + " should decay below 0.01, got " + visAfter.level(b),
+                    visAfter.level(b) < 0.01);
+        }
+    }
+
+    @Test
     public void higherSensitivityNeverProducesLowerLevel() {
         short[] tone = sinePcm(1000.0, 0.4, 2.0);
         int band1k = bandContaining(1000.0);
