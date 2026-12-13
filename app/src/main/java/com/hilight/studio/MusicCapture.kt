@@ -27,7 +27,11 @@ internal interface MusicCapture {
     fun pollMaintenance() = Unit
     /** Elapsed-realtime of the last buffer that carried any signal at all (not exact zeros). */
     val lastSignalMs: Long
+    /** Elapsed-realtime of the last received audio chunk/callback (even if silent/zeros). */
+    val lastDataMs: Long
     val startedMs: Long
+    /** False once the capture has stopped or its read thread exited on error. */
+    val isAlive: Boolean
 }
 
 /**
@@ -43,11 +47,15 @@ internal class PcmCapture private constructor(
     override val analyzer = MusicAnalyzer(SAMPLE_RATE)
     @Volatile private var record: AudioRecord? = null
     @Volatile private var running = false
+    @Volatile private var readFailed = false
     private var thread: Thread? = null
     @Volatile override var lastSignalMs = 0L
         private set
+    @Volatile override var lastDataMs = 0L
+        private set
     @Volatile override var startedMs = 0L
         private set
+    override val isAlive: Boolean get() = running && !readFailed
 
     override fun start(): Boolean {
         if (running) return true
@@ -79,8 +87,10 @@ internal class PcmCapture private constructor(
         }
         record = r
         running = true
+        readFailed = false
         startedMs = SystemClock.elapsedRealtime()
         lastSignalMs = 0L
+        lastDataMs = 0L
         thread = Thread({ readLoop(r) }, "hilight-$feed").also { it.start() }
         AppLog.i(TAG, "$feed: capturing at ${r.sampleRate} Hz")
         return true
@@ -88,23 +98,30 @@ internal class PcmCapture private constructor(
 
     private fun readLoop(r: AudioRecord) {
         val buf = ShortArray(MusicAnalyzer.HOP)
-        while (running) {
-            val n = try {
-                r.read(buf, 0, buf.size)
-            } catch (t: Throwable) {
-                AppLog.w(TAG, "$feed: read failed", t)
-                -1
+        try {
+            while (running) {
+                val n = try {
+                    r.read(buf, 0, buf.size)
+                } catch (t: Throwable) {
+                    AppLog.w(TAG, "$feed: read failed", t)
+                    -1
+                }
+                if (n < 0) {
+                    // ERROR_DEAD_OBJECT etc.: the input is gone; mark dead so the service restarts it.
+                    readFailed = true
+                    AppLog.w(TAG, "$feed: read returned $n, stopping this input")
+                    break
+                }
+                if (n == 0) continue
+                val now = SystemClock.elapsedRealtime()
+                lastDataMs = now
+                var any = false
+                for (i in 0 until n) if (buf[i].toInt() != 0) { any = true; break }
+                if (any) lastSignalMs = now
+                analyzer.pushPcm16(buf, 0, n, 1)
             }
-            if (n < 0) {
-                // ERROR_DEAD_OBJECT etc.: the input is gone; the service notices via lastSignalMs.
-                AppLog.w(TAG, "$feed: read returned $n, stopping this input")
-                break
-            }
-            if (n == 0) continue
-            var any = false
-            for (i in 0 until n) if (buf[i].toInt() != 0) { any = true; break }
-            if (any) lastSignalMs = SystemClock.elapsedRealtime()
-            analyzer.pushPcm16(buf, 0, n, 1)
+        } finally {
+            running = false
         }
     }
 
@@ -194,8 +211,11 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
     private var quietSinceMs = 0L
     @Volatile override var lastSignalMs = 0L
         private set
+    @Volatile override var lastDataMs = 0L
+        private set
     @Volatile override var startedMs = 0L
         private set
+    override val isAlive: Boolean get() = visualizer != null
     @Volatile var callbacks = 0L
         private set
 
@@ -233,6 +253,7 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
                         if (fft == null) return
                         callbacks++
                         val now = SystemClock.elapsedRealtime()
+                        lastDataMs = now
                         // Skip DC/Nyquist (indices 0, 1): an idle mix can carry a DC offset.
                         var maxAbs = 0
                         for (i in 2 until fft.size) {
@@ -269,6 +290,7 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
             visualizer = v
             startedMs = SystemClock.elapsedRealtime()
             lastSignalMs = 0L
+            lastDataMs = 0L
             AppLog.i(
                 TAG,
                 "visualizer: session 0, capture ${v.captureSize}, ${rateMilliHz / 1000.0} Hz, scalingMode=$currentScalingMode",

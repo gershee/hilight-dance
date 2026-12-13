@@ -376,3 +376,107 @@ internal fun musicFramePeriodMs(isSilent: Boolean, frame: IntArray): Long {
     val dark = frame.all { (it and 0xFFFFFF) == 0 }
     return if (dark) MusicLimits.SILENT_IDLE_FRAME_MS else MusicLimits.FRAME_MS
 }
+
+internal enum class InputRebuildReason(val logName: String) {
+    ROUTE_CHANGE("audio output route changed"),
+    DEAD_INPUT("capture read thread died"),
+    SILENT_WATCHDOG("media active but input silent"),
+}
+
+/**
+ * Pure recovery & staleness state machine for [MusicService]:
+ * - debounces output route changes ([ROUTE_DEBOUNCE_MS]) before rebuilding inputs,
+ * - restarts dead captures or inputs stuck silent while media plays ([WATCHDOG_SILENT_MS]) with
+ *   backoff ([WATCHDOG_BACKOFF_MS]),
+ * - detects stale analyzer feeds ([ANALYZER_STALE_MS]) and inactive phone playback
+ *   ([PHONE_INACTIVE_SILENCE_MS]) so the ring never freezes lit during silence.
+ */
+internal class MusicInputRecovery(
+    private val routeDebounceMs: Long = ROUTE_DEBOUNCE_MS,
+    private val watchdogSilentMs: Long = WATCHDOG_SILENT_MS,
+    private val watchdogBackoffMs: Long = WATCHDOG_BACKOFF_MS,
+    private val dataStaleMs: Long = ANALYZER_STALE_MS,
+    private val phoneInactiveSilenceMs: Long = PHONE_INACTIVE_SILENCE_MS,
+) {
+    private val lock = Any()
+    private var pendingRouteChangeAtMs = -1L
+    private var lastWatchdogOrDeadRebuildMs = Long.MIN_VALUE
+    private var phoneInactiveSinceMs = -1L
+
+    /** Records an output route change; repeated events within the debounce window reset the timer. */
+    fun onOutputRouteChanged(nowMs: Long) {
+        synchronized(lock) {
+            pendingRouteChangeAtMs = nowMs
+        }
+    }
+
+    /** True when the capture has died or produced no chunks/callbacks for longer than [dataStaleMs]. */
+    fun isDataStale(nowMs: Long, alive: Boolean, lastDataMs: Long, startedMs: Long): Boolean {
+        if (!alive) return true
+        val ref = if (lastDataMs > 0L) lastDataMs else startedMs
+        return ref > 0L && nowMs - ref > dataStaleMs
+    }
+
+    /**
+     * True once [isMusicActive] has remained false for at least [phoneInactiveSilenceMs].
+     * Null (AudioManager unavailable) or true resets the timer.
+     */
+    fun isPhoneInactiveSilent(nowMs: Long, isMusicActive: Boolean?): Boolean {
+        synchronized(lock) {
+            if (isMusicActive != false) {
+                phoneInactiveSinceMs = -1L
+                return false
+            }
+            if (phoneInactiveSinceMs < 0L) phoneInactiveSinceMs = nowMs
+            return nowMs - phoneInactiveSinceMs >= phoneInactiveSilenceMs
+        }
+    }
+
+    /**
+     * Returns an [InputRebuildReason] when inputs should be rebuilt right now, or null otherwise.
+     * Route changes bypass watchdog backoff; dead-input and silent-media rebuilds obey [watchdogBackoffMs].
+     */
+    fun pollRebuild(
+        nowMs: Long,
+        isMusicActive: Boolean,
+        anyInputDead: Boolean,
+        currentLastSignalMs: Long,
+        currentStartedMs: Long,
+        hasCurrentInput: Boolean,
+    ): InputRebuildReason? {
+        synchronized(lock) {
+            val routeAt = pendingRouteChangeAtMs
+            if (routeAt >= 0L) {
+                if (nowMs - routeAt >= routeDebounceMs) {
+                    pendingRouteChangeAtMs = -1L
+                    lastWatchdogOrDeadRebuildMs = nowMs
+                    return InputRebuildReason.ROUTE_CHANGE
+                }
+                return null
+            }
+            val backoffClear = lastWatchdogOrDeadRebuildMs == Long.MIN_VALUE ||
+                nowMs - lastWatchdogOrDeadRebuildMs >= watchdogBackoffMs
+            if (!backoffClear) return null
+            if (anyInputDead) {
+                lastWatchdogOrDeadRebuildMs = nowMs
+                return InputRebuildReason.DEAD_INPUT
+            }
+            if (isMusicActive) {
+                val ref = maxOf(currentLastSignalMs, currentStartedMs)
+                if (!hasCurrentInput || (ref > 0L && nowMs - ref > watchdogSilentMs)) {
+                    lastWatchdogOrDeadRebuildMs = nowMs
+                    return InputRebuildReason.SILENT_WATCHDOG
+                }
+            }
+            return null
+        }
+    }
+
+    companion object {
+        const val ROUTE_DEBOUNCE_MS = 1_000L
+        const val WATCHDOG_SILENT_MS = 4_000L
+        const val WATCHDOG_BACKOFF_MS = 10_000L
+        const val ANALYZER_STALE_MS = 1_500L
+        const val PHONE_INACTIVE_SILENCE_MS = 3_000L
+    }
+}
