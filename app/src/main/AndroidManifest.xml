@@ -115,7 +115,11 @@
         <service
             android:name=".MusicService"
             android:exported="false"
-            android:foregroundServiceType="microphone|mediaProjection" />
+            android:foregroundServiceType="specialUse|microphone|mediaProjection">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Visualizes device audio output on the rear LED array while Music Mode is active" />
+        </service>
 
         <!-- Invisible trampoline: permission prompt, capture consent and FGS start from foreground -->
         <activity

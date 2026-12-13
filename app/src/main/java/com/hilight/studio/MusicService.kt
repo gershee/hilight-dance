@@ -30,9 +30,10 @@ import com.hilight.core.MusicStyles
  * Music Mode: captures audio in the normal app process (which holds RECORD_AUDIO), analyses it and
  * streams ready-made frames to the privileged renderer at no more than 30 Hz.
  *
- * Runs as a microphone foreground service (plus mediaProjection when the user granted phone-audio
- * capture). It is never restarted by the system on its own (START_NOT_STICKY): a restart from the
- * background would capture audio without the user having asked.
+ * Runs as a `specialUse` foreground service, adding `microphone` only while the microphone is
+ * actually open (when source is Mic or Both) and `mediaProjection` when the user granted
+ * phone-audio capture. It is never restarted by the system on its own (START_NOT_STICKY): a
+ * restart from the background would capture audio without the user having asked.
  *
  * Every way out — user stop, tile, silence, session cap, no renderer, a failed input, or this
  * service being destroyed — goes through [Store.stopMusic], which switches the renderer document
@@ -55,6 +56,9 @@ class MusicService : Service() {
     @Volatile private var configuredSource: MusicSource? = null
     private var configuredPreferPlayback = false
     @Volatile private var visualizerFailed = false
+    @Volatile private var currentFgsType = 0
+    @Volatile private var micClosedReason = "init"
+    @Volatile private var micSuspendedAfterFallbackExit = false
 
     private val trackState = MusicTrackState()
     private var media: MusicMedia? = null
@@ -96,10 +100,15 @@ class MusicService : Service() {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
         }.getOrNull()
         val withProjection = projectionData != null && projectionCode == android.app.Activity.RESULT_OK
-        val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-            (if (withProjection || projection != null) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
+        val initialSource = store.music.value.source
+        val type = musicForegroundServiceType(
+            source = initialSource,
+            micActive = allowsMicrophoneCapture(initialSource),
+            hasProjection = withProjection || projection != null,
+        )
         try {
             startForeground(NOTIFICATION_ID, notification(), type)
+            currentFgsType = type
         } catch (t: Throwable) {
             // ForegroundServiceStartNotAllowedException / SecurityException: started from the
             // background without a visible activity. MusicLaunchActivity exists to avoid this.
@@ -123,21 +132,24 @@ class MusicService : Service() {
                             AppLog.i(TAG, "media projection stopped by the system or user")
                             projection = null
                             configuredSource = null
-                            runCatching {
-                                startForeground(
-                                    NOTIFICATION_ID,
-                                    notification(),
-                                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-                                )
-                            }.onFailure {
-                                AppLog.w(TAG, "could not drop mediaProjection foreground service type", it)
-                            }
+                            syncForegroundServiceType(
+                                source = store.music.value.source,
+                                micActive = mic != null,
+                                hasProjection = false,
+                            )
                         }
                     }, main)
                 }.onFailure { AppLog.w(TAG, "registerCallback failed", it) }
                 projection = p
-                deafVisualizer.onProjectionGranted()
+                if (deafVisualizer.onProjectionGranted()) {
+                    micSuspendedAfterFallbackExit = true
+                }
                 cancelCaptureOfferNotification()
+                syncForegroundServiceType(
+                    source = store.music.value.source,
+                    micActive = mic != null,
+                    hasProjection = true,
+                )
                 // Force the loop to rebuild the phone input around the new projection.
                 configuredSource = null
                 AppLog.i(TAG, "media projection granted for playback capture")
@@ -194,11 +206,67 @@ class MusicService : Service() {
     }
 
     private fun releaseInputs() {
-        mic?.stop()
-        mic = null
+        closeMic(
+            source = configuredSource ?: store.music.value.source,
+            reason = "session_stop",
+            updateFgs = false,
+        )
         phone?.stop()
         phone = null
         configuredSource = null
+    }
+
+    private fun syncForegroundServiceType(
+        source: MusicSource,
+        micActive: Boolean,
+        hasProjection: Boolean = projection != null,
+    ) {
+        val desired = musicForegroundServiceType(source, micActive, hasProjection)
+        if (desired == currentFgsType) return
+        runCatching {
+            startForeground(NOTIFICATION_ID, notification(), desired)
+            currentFgsType = desired
+            AppLog.i(TAG, "fgs type -> 0x${desired.toString(16)} (source=${source.key}, mic=$micActive, proj=$hasProjection)")
+        }.onFailure {
+            AppLog.w(TAG, "could not update foreground service type to 0x${desired.toString(16)}", it)
+        }
+    }
+
+    private fun openMic(source: MusicSource, reason: String): Boolean {
+        if (!allowsMicrophoneCapture(source)) {
+            micClosedReason = "source_phone"
+            AppLog.w(TAG, "mic open refused (reason=$reason, source=${source.key})")
+            syncForegroundServiceType(source, micActive = false)
+            return false
+        }
+        if (mic?.isAlive == true) return true
+        if (mic != null) {
+            closeMic(source, reason = "dead_input", updateFgs = false)
+        }
+        syncForegroundServiceType(source, micActive = true)
+        val cap = PcmCapture.mic(this, source).takeIf { it.start() }
+        if (cap == null) {
+            micClosedReason = "start_failed"
+            AppLog.w(TAG, "mic closed (reason=start_failed, source=${source.key})")
+            syncForegroundServiceType(source, micActive = false)
+            return false
+        }
+        mic = cap
+        AppLog.i(TAG, "mic opened (reason=$reason, source=${source.key})")
+        return true
+    }
+
+    private fun closeMic(source: MusicSource, reason: String, updateFgs: Boolean = true) {
+        val existing = mic
+        mic = null
+        micClosedReason = reason
+        if (existing != null) {
+            existing.stop()
+            AppLog.i(TAG, "mic closed (reason=$reason, source=${source.key})")
+        }
+        if (updateFgs && !stopping) {
+            syncForegroundServiceType(source, micActive = false)
+        }
     }
 
     // ------------------------------------------------------------------ loop
@@ -242,6 +310,7 @@ class MusicService : Service() {
                         lastRequestedPreferPlayback != settings.preferPlaybackCapture)
                 ) {
                     deafVisualizer.onSourceOrPreferenceChanged()
+                    micSuspendedAfterFallbackExit = false
                     cancelCaptureOfferNotification()
                     visualizerFailed = false
                     rebuildLogReason = "source/preference changed"
@@ -292,22 +361,30 @@ class MusicService : Service() {
 
                 val playbackSnap = readPlaybackSnapshot(audio)
                 val activeMedia = playbackSnap.isMediaActive
+                val strictMediaActive = playbackSnap.isStrictMediaActive
+                val visBefore = phone as? VisualizerCapture
+                val visRms = visBefore?.analyzer?.snapshot()?.loudness ?: 0.0
                 val hasRecordAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
                 when (
                     deafVisualizer.update(
                         nowMs = frameStart,
-                        visualizerPresent = phone is VisualizerCapture,
-                        mediaPlaybackActive = activeMedia,
-                        visualizerLastSignalMs = (phone as? VisualizerCapture)?.lastSignalMs ?: 0L,
+                        visualizerPresent = visBefore != null,
+                        mediaPlaybackActive = strictMediaActive,
+                        visualizerLastSignalMs = visBefore?.lastSignalMs ?: 0L,
                         hasProjection = projection != null,
                         hasRecordAudio = hasRecordAudio,
                         sourceAllowsMicFallback = allowsDeafVisualizerMicFallback(settings),
+                        visualizerRms = visRms,
                     )
                 ) {
                     DeafVisualizerTransition.ESCALATE_PLAYBACK_CAPTURE -> {
                         val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
                         AppLog.i(TAG, "deaf visualizer: escalating to playback capture (${freshSnap.diagFields()})")
+                        if (mic != null && settings.source != MusicSource.MIC) {
+                            closeMic(settings.source, reason = "playback_capture")
+                            micSuspendedAfterFallbackExit = true
+                        }
                         visualizerFailed = true
                         cancelCaptureOfferNotification()
                         rebuildLogReason = "deaf visualizer -> playback capture"
@@ -318,11 +395,7 @@ class MusicService : Service() {
                     DeafVisualizerTransition.ESCALATE_MIC_FALLBACK -> {
                         val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
                         AppLog.i(TAG, "deaf visualizer: falling back to mic input (${freshSnap.diagFields()})")
-                        if (mic == null || mic?.isAlive == false) {
-                            mic?.stop()
-                            mic = PcmCapture.mic(this).takeIf { it.start() }
-                        }
-                        if (mic == null) {
+                        if (!openMic(settings.source, reason = "deaf_visualizer_fallback")) {
                             deafVisualizer.onMicFallbackStartFailed()
                             AppLog.w(
                                 TAG,
@@ -330,6 +403,12 @@ class MusicService : Service() {
                             )
                             postCaptureOfferNotification()
                         } else {
+                            // Keep Visualizer running alongside mic fallback so recovery can be detected.
+                            if (phone !is VisualizerCapture && projection == null) {
+                                phone?.stop()
+                                phone = VisualizerCapture(this) { readPlaybackSnapshot(audioManager).isMediaActive }
+                                    .takeIf { it.start() }
+                            }
                             current = mic
                         }
                     }
@@ -342,17 +421,31 @@ class MusicService : Service() {
                         val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
                         AppLog.i(TAG, "deaf visualizer recovered: returning to Visualizer (${freshSnap.diagFields()})")
                         cancelCaptureOfferNotification()
+                        closeMic(settings.source, reason = "visualizer_recovered")
+                        micSuspendedAfterFallbackExit = true
                         if (phone !is VisualizerCapture) {
                             visualizerFailed = false
                             rebuildLogReason = "deaf visualizer -> visualizer"
                             rebuildAllPending = true
                             configuredSource = null
                             continue
-                        } else if (settings.source == MusicSource.PHONE) {
-                            mic?.stop()
-                            mic = null
+                        } else {
                             current = phone
                         }
+                    }
+                    DeafVisualizerTransition.EXIT_MIC_FALLBACK_MEDIA_STOPPED -> {
+                        val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
+                        AppLog.i(TAG, "deaf visualizer: media stopped; closing mic fallback (${freshSnap.diagFields()})")
+                        closeMic(settings.source, reason = "media_stopped")
+                        micSuspendedAfterFallbackExit = true
+                        current = phone
+                    }
+                    DeafVisualizerTransition.EXIT_MIC_FALLBACK_TIMEOUT -> {
+                        val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
+                        AppLog.i(TAG, "deaf visualizer: 30m mic fallback cap reached; closing mic (${freshSnap.diagFields()})")
+                        closeMic(settings.source, reason = "fallback_30m_cap")
+                        micSuspendedAfterFallbackExit = true
+                        current = phone
                     }
                     DeafVisualizerTransition.NONE -> Unit
                 }
@@ -360,11 +453,18 @@ class MusicService : Service() {
                 val deadMic = mic?.isAlive == false
                 val deadPhone = phone?.isAlive == false
                 val currentForWatchdog = current ?: phone ?: mic
+                val watchdogVis = currentForWatchdog as? VisualizerCapture
+                val watchdogMediaActive = if (watchdogVis != null) strictMediaActive else activeMedia
+                val watchdogLastSignalMs = if (watchdogVis != null) {
+                    maxOf(watchdogVis.lastSignalMs, watchdogVis.lastNonZeroRmsMs)
+                } else {
+                    currentForWatchdog?.lastSignalMs ?: 0L
+                }
                 val rebuildReason = recovery.pollRebuild(
                     nowMs = frameStart,
-                    isMusicActive = activeMedia,
+                    isMusicActive = watchdogMediaActive,
                     anyInputDead = deadMic || deadPhone,
-                    currentLastSignalMs = currentForWatchdog?.lastSignalMs ?: 0L,
+                    currentLastSignalMs = watchdogLastSignalMs,
                     currentStartedMs = currentForWatchdog?.startedMs ?: 0L,
                     hasCurrentInput = currentForWatchdog != null,
                     suppressSilentWatchdog = deafVisualizer.mode != DeafVisualizerMode.NORMAL,
@@ -373,12 +473,21 @@ class MusicService : Service() {
                     val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
                     when (rebuildReason) {
                         InputRebuildReason.ROUTE_CHANGE -> {
+                            if (deafVisualizer.mode == DeafVisualizerMode.MIC_FALLBACK) {
+                                closeMic(settings.source, reason = "route_change")
+                                micSuspendedAfterFallbackExit = true
+                            }
                             deafVisualizer.onUserRouteChanged()
                             cancelCaptureOfferNotification()
                             visualizerFailed = false
                         }
                         InputRebuildReason.SILENT_WATCHDOG -> {
-                            if (phone is VisualizerCapture) {
+                            val currentVis = phone as? VisualizerCapture
+                            val currentVisRms = currentVis?.analyzer?.snapshot()?.loudness ?: 0.0
+                            if (currentVis != null &&
+                                strictMediaActive &&
+                                currentVisRms <= DeafVisualizerTracker.DEAF_RMS_THRESHOLD
+                            ) {
                                 deafVisualizer.onVisualizerRebuilt(frameStart)
                             }
                         }
@@ -396,10 +505,12 @@ class MusicService : Service() {
                 }
 
                 val vis = phone as? VisualizerCapture
+                val currentVisRms = vis?.analyzer?.snapshot()?.loudness ?: 0.0
                 val visualizerSilent = deafVisualizer.mode == DeafVisualizerMode.NOTIFY_CAPTURE ||
                     deafVisualizer.mode == DeafVisualizerMode.MIC_FALLBACK ||
-                    (vis != null && activeMedia &&
-                        (frameStart - maxOf(vis.lastSignalMs, vis.startedMs) > VISUALIZER_SILENT_MS ||
+                    (vis != null && strictMediaActive &&
+                        currentVisRms <= DeafVisualizerTracker.DEAF_RMS_THRESHOLD &&
+                        (frameStart - maxOf(vis.lastSignalMs, vis.lastNonZeroRmsMs, vis.startedMs) > VISUALIZER_SILENT_MS ||
                             (vis.lastSignalMs == 0L && deafVisualizer.rebuildsWithoutSignal > 0)))
                 val micInput = mic
                 val micBlocked = micInput != null &&
@@ -562,7 +673,8 @@ class MusicService : Service() {
                             snap.levels.joinToString(",") { "%.2f".format(it) } +
                             " visSilent=$visualizerSilent micZeros=$micBlocked " +
                             "playbackBlocked=$playbackBlocked thermalDim=$thermalDimmed " +
-                            "${logSnap.diagFields()} fallback=${deafVisualizer.mode.logName} remaining=$remStr",
+                            "${logSnap.diagFields()} fallback=${deafVisualizer.mode.logName} " +
+                                "mic=${formatMicStatus(mic != null, micClosedReason)} remaining=$remStr",
                     )
                 }
 
@@ -588,21 +700,41 @@ class MusicService : Service() {
         reason: String = "initial",
         diagSnap: AudioPlaybackSnapshot = readPlaybackSnapshot(audioManager),
     ): Boolean {
-        val wantMic = settings.source != MusicSource.PHONE ||
-            deafVisualizer.mode == DeafVisualizerMode.MIC_FALLBACK
-        val wantPhone = settings.source != MusicSource.MIC
-        if (!wantMic || rebuildAll || mic?.isAlive == false) {
-            mic?.stop()
-            mic = null
+        val wantMic = when (settings.source) {
+            MusicSource.PHONE -> false
+            MusicSource.MIC -> true
+            MusicSource.BOTH -> deafVisualizer.mode == DeafVisualizerMode.MIC_FALLBACK ||
+                !micSuspendedAfterFallbackExit
         }
-        if (wantMic && mic == null) {
-            mic = PcmCapture.mic(this).takeIf { it.start() }
-            if (mic == null) AppLog.w(TAG, "microphone input could not start")
+        val wantPhone = settings.source != MusicSource.MIC
+        val micReason = if (deafVisualizer.mode == DeafVisualizerMode.MIC_FALLBACK) {
+            "deaf_visualizer_fallback"
+        } else {
+            "source_${settings.source.key}"
+        }
+        if (!wantMic) {
+            val closeReason = if (settings.source == MusicSource.PHONE) "source_phone" else micClosedReason
+            closeMic(settings.source, reason = closeReason)
+        } else {
+            if (rebuildAll || mic?.isAlive == false) {
+                val closeReason = if (mic?.isAlive == false) "dead_input" else "rebuild"
+                closeMic(settings.source, reason = closeReason, updateFgs = false)
+            }
+            if (mic == null) {
+                if (!openMic(settings.source, reason = micReason)) {
+                    AppLog.w(TAG, "microphone input could not start")
+                }
+            } else {
+                syncForegroundServiceType(settings.source, micActive = true)
+            }
         }
         phone?.stop()
         phone = null
         if (wantPhone) {
             val p = projection
+            if (deafVisualizer.mode == DeafVisualizerMode.MIC_FALLBACK && p == null) {
+                visualizerFailed = false
+            }
             val usePlayback = p != null && (settings.preferPlaybackCapture || visualizerFailed)
             if (usePlayback) {
                 phone = PcmCapture.playback(this, p).takeIf { it.start() }
@@ -626,7 +758,7 @@ class MusicService : Service() {
         AppLog.i(
             TAG,
             "inputs ($reason): mic=${mic?.feed} phone=${phone?.feed} " +
-                "(source ${settings.source.key}, ${diagSnap.diagFields()})",
+                "(source ${settings.source.key}, mic=${formatMicStatus(mic != null, micClosedReason)}, ${diagSnap.diagFields()})",
         )
         return mic != null || phone != null
     }

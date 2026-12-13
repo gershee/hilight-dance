@@ -1,5 +1,6 @@
 package com.hilight.studio
 
+import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.os.PowerManager
@@ -455,6 +456,9 @@ internal fun isMediaPlaybackUsage(usage: Int): Boolean = when (usage) {
     else -> false
 }
 
+/** Strict media-only usage check used for deaf-visualizer detection (excludes GAME and UNKNOWN). */
+internal fun isStrictMediaUsage(usage: Int): Boolean = usage == AudioAttributes.USAGE_MEDIA
+
 /** Privacy-safe label for an [AudioAttributes] usage constant. */
 internal fun audioUsageLabel(usage: Int): String = when (usage) {
     AudioAttributes.USAGE_UNKNOWN -> "UNKNOWN"
@@ -473,10 +477,40 @@ internal fun audioUsageLabel(usage: Int): String = when (usage) {
     else -> usage.toString()
 }
 
+/** Whether [source] allows opening the microphone AudioRecord at all (hard rule: never on PHONE). */
+internal fun allowsMicrophoneCapture(source: MusicSource): Boolean = source != MusicSource.PHONE
+
 /** Whether [settings] allows automatic microphone fallback if the system Visualizer goes deaf. */
 internal fun allowsDeafVisualizerMicFallback(settings: MusicSettings): Boolean =
-    settings.source == MusicSource.BOTH ||
-        (settings.source == MusicSource.PHONE && !settings.preferPlaybackCapture)
+    settings.source == MusicSource.BOTH
+
+/**
+ * Computes the foreground service type mask for [MusicService].
+ * Never attaches [ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE] unless [micActive] is true AND
+ * [source] explicitly permits microphone capture; falls back to [ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE]
+ * when neither microphone nor media projection is active.
+ */
+internal fun musicForegroundServiceType(
+    source: MusicSource,
+    micActive: Boolean,
+    hasProjection: Boolean,
+): Int {
+    var type = 0
+    if (micActive && allowsMicrophoneCapture(source)) {
+        type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+    }
+    if (hasProjection) {
+        type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+    }
+    if (type == 0) {
+        type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+    }
+    return type
+}
+
+/** Diagnostic mic status string for 5 s MusicService logs: `open` or `closed(<reason>)`. */
+internal fun formatMicStatus(micOpen: Boolean, closedReason: String): String =
+    if (micOpen) "open" else "closed($closedReason)"
 
 /** Privacy-safe snapshot of AudioManager playback & routing state for gating and diagnostics. */
 internal data class AudioPlaybackSnapshot(
@@ -489,6 +523,17 @@ internal data class AudioPlaybackSnapshot(
 
     val isMediaActive: Boolean
         get() = isMusicActive == true || hasMediaPlaybackConfig
+
+    /** True only when at least one active playback config has USAGE_MEDIA. */
+    val hasUsageMediaConfig: Boolean
+        get() = activePlaybackUsages.any(::isStrictMediaUsage)
+
+    /**
+     * Strict condition for deaf-visualizer detection: requires BOTH `isMusicActive == true`
+     * AND an active `USAGE_MEDIA` playback configuration (excludes USAGE_GAME / USAGE_UNKNOWN).
+     */
+    val isStrictMediaActive: Boolean
+        get() = isMusicActive == true && hasUsageMediaConfig
 
     fun musicActiveStr(): String = isMusicActive?.toString() ?: "unknown"
 
@@ -664,52 +709,71 @@ internal enum class DeafVisualizerTransition {
     ESCALATE_MIC_FALLBACK,
     ESCALATE_NOTIFY_CAPTURE,
     RECOVER_TO_VISUALIZER,
+    EXIT_MIC_FALLBACK_MEDIA_STOPPED,
+    EXIT_MIC_FALLBACK_TIMEOUT,
 }
 
 /**
  * Escalates away from a deaf session-0 [VisualizerCapture] after [requiredRebuilds] silent watchdog
- * rebuilds plus [silentAfterRebuildsMs] of flat/zero output while media playback is active:
+ * rebuilds plus [silentAfterRebuildsMs] of truly ~0 RMS output while strict `USAGE_MEDIA` playback
+ * is active:
  * (i) `AudioPlaybackCapture` if a `MediaProjection` is held,
- * (ii) automatic microphone fallback if `RECORD_AUDIO` is granted and settings allow,
+ * (ii) automatic microphone fallback only when `source == BOTH` and `RECORD_AUDIO` is granted
+ *      (exiting within [mediaStoppedExitMs] when media stops, on Visualizer signal returning, on
+ *      route/source change, on session stop, and at a hard cap of [maxMicFallbackMs]),
  * (iii) otherwise a one-shot capture-consent notification.
- * Automatically returns to Visualizer as soon as it delivers real signal again.
  */
 internal class DeafVisualizerTracker(
     private val requiredRebuilds: Int = REQUIRED_REBUILDS,
     private val silentAfterRebuildsMs: Long = SILENT_AFTER_REBUILDS_MS,
+    private val mediaStoppedExitMs: Long = MEDIA_STOPPED_EXIT_MS,
+    private val maxMicFallbackMs: Long = MAX_MIC_FALLBACK_MS,
+    private val deafRmsThreshold: Double = DEAF_RMS_THRESHOLD,
 ) {
+    private val lock = Any()
+    @Volatile
     var mode: DeafVisualizerMode = DeafVisualizerMode.NORMAL
         private set
+    @Volatile
     var rebuildsWithoutSignal: Int = 0
         private set
     private var silentSinceMs: Long = -1L
     private var escalatedAtMs: Long = -1L
     private var lastSeenVisualizerSignalMs: Long = 0L
+    private var mediaStoppedSinceMs: Long = -1L
+    private var micFallbackCapped: Boolean = false
 
     fun onVisualizerRebuilt(nowMs: Long) {
-        if (mode != DeafVisualizerMode.NORMAL) return
-        rebuildsWithoutSignal++
-        silentSinceMs = -1L
-        lastSeenVisualizerSignalMs = 0L
-        escalatedAtMs = -1L
-        if (nowMs < 0L) silentSinceMs = -1L
-    }
-
-    fun onUserRouteChanged() = resetToNormal()
-
-    fun onSourceOrPreferenceChanged() = resetToNormal()
-
-    fun onProjectionGranted() {
-        if (mode == DeafVisualizerMode.MIC_FALLBACK || mode == DeafVisualizerMode.NOTIFY_CAPTURE) {
-            mode = DeafVisualizerMode.PLAYBACK_CAPTURE
+        synchronized(lock) {
+            if (mode != DeafVisualizerMode.NORMAL) return
+            rebuildsWithoutSignal++
             silentSinceMs = -1L
+            lastSeenVisualizerSignalMs = 0L
+            escalatedAtMs = -1L
+            if (nowMs < 0L) silentSinceMs = -1L
         }
     }
 
-    fun onMicFallbackStartFailed(): DeafVisualizerTransition {
+    fun onUserRouteChanged() = synchronized(lock) { resetToNormal(clearCap = true) }
+
+    fun onSourceOrPreferenceChanged() = synchronized(lock) { resetToNormal(clearCap = true) }
+
+    fun onProjectionGranted(): Boolean = synchronized(lock) {
+        val wasMicFallback = mode == DeafVisualizerMode.MIC_FALLBACK
+        if (wasMicFallback || mode == DeafVisualizerMode.NOTIFY_CAPTURE) {
+            mode = DeafVisualizerMode.PLAYBACK_CAPTURE
+            silentSinceMs = -1L
+            mediaStoppedSinceMs = -1L
+            micFallbackCapped = false
+        }
+        wasMicFallback
+    }
+
+    fun onMicFallbackStartFailed(): DeafVisualizerTransition = synchronized(lock) {
         if (mode != DeafVisualizerMode.MIC_FALLBACK) return DeafVisualizerTransition.NONE
         mode = DeafVisualizerMode.NOTIFY_CAPTURE
-        return DeafVisualizerTransition.ESCALATE_NOTIFY_CAPTURE
+        mediaStoppedSinceMs = -1L
+        DeafVisualizerTransition.ESCALATE_NOTIFY_CAPTURE
     }
 
     fun update(
@@ -720,27 +784,56 @@ internal class DeafVisualizerTracker(
         hasProjection: Boolean,
         hasRecordAudio: Boolean,
         sourceAllowsMicFallback: Boolean,
-    ): DeafVisualizerTransition {
+        visualizerRms: Double = 0.0,
+    ): DeafVisualizerTransition = synchronized(lock) {
         when (mode) {
-            DeafVisualizerMode.MIC_FALLBACK,
-            DeafVisualizerMode.NOTIFY_CAPTURE -> {
+            DeafVisualizerMode.MIC_FALLBACK -> {
                 if (visualizerPresent && visualizerLastSignalMs > escalatedAtMs) {
-                    resetToNormal(lastSignalMs = visualizerLastSignalMs)
+                    resetToNormal(lastSignalMs = visualizerLastSignalMs, clearCap = true)
                     return DeafVisualizerTransition.RECOVER_TO_VISUALIZER
                 }
-                if (mode == DeafVisualizerMode.NOTIFY_CAPTURE && hasProjection) {
+                if (hasProjection) {
                     mode = DeafVisualizerMode.PLAYBACK_CAPTURE
                     escalatedAtMs = nowMs
+                    mediaStoppedSinceMs = -1L
+                    micFallbackCapped = false
                     return DeafVisualizerTransition.ESCALATE_PLAYBACK_CAPTURE
                 }
-                return DeafVisualizerTransition.NONE
+                if (nowMs - escalatedAtMs >= maxMicFallbackMs) {
+                    resetToNormal(clearCap = false)
+                    micFallbackCapped = true
+                    return DeafVisualizerTransition.EXIT_MIC_FALLBACK_TIMEOUT
+                }
+                if (!mediaPlaybackActive) {
+                    if (mediaStoppedSinceMs < 0L) mediaStoppedSinceMs = nowMs
+                    if (nowMs - mediaStoppedSinceMs >= mediaStoppedExitMs) {
+                        resetToNormal(clearCap = false)
+                        return DeafVisualizerTransition.EXIT_MIC_FALLBACK_MEDIA_STOPPED
+                    }
+                } else {
+                    mediaStoppedSinceMs = -1L
+                }
+                DeafVisualizerTransition.NONE
+            }
+            DeafVisualizerMode.NOTIFY_CAPTURE -> {
+                if (visualizerPresent && visualizerLastSignalMs > escalatedAtMs) {
+                    resetToNormal(lastSignalMs = visualizerLastSignalMs, clearCap = true)
+                    return DeafVisualizerTransition.RECOVER_TO_VISUALIZER
+                }
+                if (hasProjection) {
+                    mode = DeafVisualizerMode.PLAYBACK_CAPTURE
+                    escalatedAtMs = nowMs
+                    micFallbackCapped = false
+                    return DeafVisualizerTransition.ESCALATE_PLAYBACK_CAPTURE
+                }
+                DeafVisualizerTransition.NONE
             }
             DeafVisualizerMode.PLAYBACK_CAPTURE -> {
                 if (!hasProjection) {
-                    resetToNormal()
+                    resetToNormal(clearCap = true)
                     return DeafVisualizerTransition.RECOVER_TO_VISUALIZER
                 }
-                return DeafVisualizerTransition.NONE
+                DeafVisualizerTransition.NONE
             }
             DeafVisualizerMode.NORMAL -> {
                 if (!visualizerPresent) {
@@ -751,9 +844,13 @@ internal class DeafVisualizerTracker(
                     lastSeenVisualizerSignalMs = visualizerLastSignalMs
                     rebuildsWithoutSignal = 0
                     silentSinceMs = -1L
+                    micFallbackCapped = false
                     return DeafVisualizerTransition.NONE
                 }
-                if (!mediaPlaybackActive || rebuildsWithoutSignal < requiredRebuilds) {
+                if (!mediaPlaybackActive ||
+                    rebuildsWithoutSignal < requiredRebuilds ||
+                    visualizerRms > deafRmsThreshold
+                ) {
                     silentSinceMs = -1L
                     return DeafVisualizerTransition.NONE
                 }
@@ -763,12 +860,13 @@ internal class DeafVisualizerTracker(
                 }
                 if (nowMs - silentSinceMs > silentAfterRebuildsMs) {
                     escalatedAtMs = nowMs
+                    mediaStoppedSinceMs = -1L
                     return when {
                         hasProjection -> {
                             mode = DeafVisualizerMode.PLAYBACK_CAPTURE
                             DeafVisualizerTransition.ESCALATE_PLAYBACK_CAPTURE
                         }
-                        hasRecordAudio && sourceAllowsMicFallback -> {
+                        hasRecordAudio && sourceAllowsMicFallback && !micFallbackCapped -> {
                             mode = DeafVisualizerMode.MIC_FALLBACK
                             DeafVisualizerTransition.ESCALATE_MIC_FALLBACK
                         }
@@ -778,21 +876,26 @@ internal class DeafVisualizerTracker(
                         }
                     }
                 }
-                return DeafVisualizerTransition.NONE
+                DeafVisualizerTransition.NONE
             }
         }
     }
 
-    private fun resetToNormal(lastSignalMs: Long = 0L) {
+    private fun resetToNormal(lastSignalMs: Long = 0L, clearCap: Boolean = true) {
         mode = DeafVisualizerMode.NORMAL
         rebuildsWithoutSignal = 0
         silentSinceMs = -1L
         escalatedAtMs = -1L
         lastSeenVisualizerSignalMs = lastSignalMs
+        mediaStoppedSinceMs = -1L
+        if (clearCap) micFallbackCapped = false
     }
 
     companion object {
         const val REQUIRED_REBUILDS = 2
-        const val SILENT_AFTER_REBUILDS_MS = 6_000L
+        const val SILENT_AFTER_REBUILDS_MS = 8_000L
+        const val MEDIA_STOPPED_EXIT_MS = 3_000L
+        const val MAX_MIC_FALLBACK_MS = 30 * 60_000L
+        const val DEAF_RMS_THRESHOLD = 0.00005
     }
 }

@@ -50,6 +50,10 @@ internal class PcmCapture private constructor(
     private var thread: Thread? = null
     @Volatile override var lastSignalMs = 0L
         private set
+    @Volatile var lastNonZeroRmsMs = 0L
+        private set
+    @Volatile var lastRms = 0.0
+        private set
     @Volatile override var lastDataMs = 0L
         private set
     @Volatile override var startedMs = 0L
@@ -151,23 +155,42 @@ internal class PcmCapture private constructor(
             .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
             .build()
 
+        /**
+         * Single chokepoint for creating a microphone [AudioRecord]. Refuses and logs whenever
+         * [source] is [MusicSource.PHONE] so no code path can open the mic unless the user selected
+         * MIC or BOTH.
+         */
+        internal fun createMicAudioRecord(
+            source: MusicSource,
+            logWarning: (String) -> Unit = { AppLog.w(TAG, it) },
+            factory: () -> AudioRecord?,
+        ): AudioRecord? {
+            if (!allowsMicrophoneCapture(source)) {
+                logWarning("MIC: refused AudioRecord(MIC) because source=${source.key}")
+                return null
+            }
+            return factory()
+        }
+
         /** Room audio. UNPROCESSED where the device offers it: no AGC flattening the dynamics. */
-        fun mic(ctx: Context): PcmCapture = PcmCapture(ctx, MusicFeed.MIC) {
-            if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
-                PackageManager.PERMISSION_GRANTED
-            ) return@PcmCapture null
-            val audio = ctx.getSystemService(AudioManager::class.java)
-            val unprocessed = audio?.getProperty(
-                AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED,
-            ) == "true"
-            AudioRecord.Builder()
-                .setAudioSource(
-                    if (unprocessed) MediaRecorder.AudioSource.UNPROCESSED
-                    else MediaRecorder.AudioSource.MIC,
-                )
-                .setAudioFormat(format())
-                .setBufferSizeInBytes(bufferBytes())
-                .build()
+        fun mic(ctx: Context, source: MusicSource): PcmCapture = PcmCapture(ctx, MusicFeed.MIC) {
+            createMicAudioRecord(source) {
+                if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) return@createMicAudioRecord null
+                val audio = ctx.getSystemService(AudioManager::class.java)
+                val unprocessed = audio?.getProperty(
+                    AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED,
+                ) == "true"
+                AudioRecord.Builder()
+                    .setAudioSource(
+                        if (unprocessed) MediaRecorder.AudioSource.UNPROCESSED
+                        else MediaRecorder.AudioSource.MIC,
+                    )
+                    .setAudioFormat(format())
+                    .setBufferSizeInBytes(bufferBytes())
+                    .build()
+            }
         }
 
         /**
@@ -214,6 +237,10 @@ internal class VisualizerCapture(
     private var quietSinceMs = 0L
     @Volatile override var lastSignalMs = 0L
         private set
+    @Volatile var lastNonZeroRmsMs = 0L
+        private set
+    @Volatile var lastRms = 0.0
+        private set
     @Volatile override var lastDataMs = 0L
         private set
     @Volatile override var startedMs = 0L
@@ -258,7 +285,12 @@ internal class VisualizerCapture(
                         val now = SystemClock.elapsedRealtime()
                         lastDataMs = now
                         analyzer.pushVisualizerFft(fft, rate, stepMs)
-                        val snapSilent = analyzer.snapshot().silent
+                        val snap = analyzer.snapshot()
+                        lastRms = snap.loudness
+                        if (snap.loudness > DeafVisualizerTracker.DEAF_RMS_THRESHOLD) {
+                            lastNonZeroRmsMs = now
+                        }
+                        val snapSilent = snap.silent
                         // Ignore 1-LSB idle dither below VISUALIZER_SILENCE_RMS so a deaf Visualizer
                         // cannot mask itself from the silent-media watchdog.
                         if (!snapSilent) lastSignalMs = now
@@ -290,6 +322,8 @@ internal class VisualizerCapture(
             visualizer = v
             startedMs = SystemClock.elapsedRealtime()
             lastSignalMs = 0L
+            lastNonZeroRmsMs = 0L
+            lastRms = 0.0
             lastDataMs = 0L
             AppLog.i(
                 TAG,
@@ -335,6 +369,8 @@ internal class VisualizerCapture(
         synchronized(visLock) {
             pendingNormalizedSwitch = false
             quietSinceMs = 0L
+            lastNonZeroRmsMs = 0L
+            lastRms = 0.0
             val v = visualizer ?: return
             visualizer = null
             runCatching { v.enabled = false }
