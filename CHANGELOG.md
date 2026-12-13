@@ -2,6 +2,13 @@
 
 All notable changes to HiLight Studio are documented here.
 
+## 1.0.19-dance.9 — 2026-12-13
+
+- Music Mode (privacy fix): removed automatic microphone fallback for `source = PHONE` so the app opens the microphone only when the user selects `MIC` or `BOTH`, added a single-chokepoint guard in `PcmCapture.createMicAudioRecord` that refuses and logs `AudioRecord(MIC)` when `source == PHONE`, and switched `MusicService` to `specialUse` FGS whenever the mic is not open (dropping `FOREGROUND_SERVICE_TYPE_MICROPHONE`).
+- Music Mode: for `source = BOTH`, kept `VisualizerCapture` running alongside `MIC_FALLBACK` for recovery detection and added mandatory mic release (stopping `AudioRecord` and dropping `FOREGROUND_SERVICE_TYPE_MICROPHONE`) within 3 s of media playback stopping, on Visualizer signal returning, on route change, on session stop, and at a 30-min hard cap.
+- Music Mode: tightened deaf-visualizer detection to require `isMusicActive == true` AND an active `USAGE_MEDIA` playback configuration (excluding `USAGE_GAME` / `USAGE_UNKNOWN`) with truly ~0 Visualizer RMS (`<= 0.00005`) for `> 8 s` after 2 watchdog rebuilds.
+- Music Mode: logged every mic open/close with its reason and added `mic=open|closed(<reason>)` to 5 s status diagnostics; updated `ROOTCAUSE.md` (`ROOTCAUSE-dance9`), `NOTES.md`, and `MusicRecoveryTest`.
+
 ## 1.0.19-dance.8 — 2026-12-13
 
 - Music Mode: ignored `TYPE_REMOTE_SUBMIX` and non-user output sinks (`TYPE_TELEPHONY`, `TYPE_BUS`, earpiece, etc.) in `AudioDeviceCallback` and capped output-route rebuilds to at least 3 s apart to eliminate rebuild storms.

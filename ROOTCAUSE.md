@@ -135,3 +135,31 @@
 
 - `MusicService.kt:556-575`: `registerAudioDeviceCallback()` filters added/removed devices only by `it.isSink` with no device-type allowlist. Every `TYPE_REMOTE_SUBMIX (25)` add/remove (and any non-user sink such as `TYPE_TELEPHONY (18)` or `TYPE_BUS (21)`) calls `recovery.onOutputRouteChanged(now)`.
 - `Music.kt:407-411, 448-456`: `MusicInputRecovery.pollRebuild()` only enforces a 1 s debounce (`ROUTE_DEBOUNCE_MS`) and explicitly allows route changes to bypass backoff ("Route changes bypass watchdog backoff") with no minimum interval between route rebuilds. When `types=25` flaps every ~0.5 s–3 s, debounces reset and rebuilds fire repeatedly (4× in 15 s in the car field report).
+
+---
+
+## ROOTCAUSE-dance9 — Mic fallback keeps the microphone open (privacy regression)
+
+**Target:** `com.hilight.studio` (`1.0.19-dance.8`, HEAD `4af5f72`) on Pixel 11 Pro, `source = phone`, Always-on.
+**Field report:** HiLight Dance randomly keeps the microphone open (Android green mic indicator stays on).
+
+### Confirmed defects in `4af5f72`
+
+1. **No exit from `MIC_FALLBACK` when media playback stops & no duration cap (`Music.kt:725-737`, `MusicService.kt:591-592`):**
+   - `DeafVisualizerTracker.update()` shared one branch for `MIC_FALLBACK` and `NOTIFY_CAPTURE` (`Music.kt:725-737`) that ignored `mediaPlaybackActive` completely and had no maximum duration cap. Once entered, the only exits were `visualizerPresent && visualizerLastSignalMs > escalatedAtMs` or user route/source change. When playback stopped, `MusicService.kt:591-592` kept `wantMic = true` and held the `AudioRecord(MIC)` open indefinitely.
+2. **Visualizer recovery risk under `MIC_FALLBACK` (`Music.kt:727`, `MusicService.kt:351-355, 370, 602-623`):**
+   - Recovery required `visualizerPresent && visualizerLastSignalMs > escalatedAtMs` (`Music.kt:727`), while `MusicService.kt:370` set `suppressSilentWatchdog = deafVisualizer.mode != DeafVisualizerMode.NORMAL`. If `VisualizerCapture.start()` failed during an input rebuild (`MusicService.kt:611-621`), `phone` stayed `null` with no recovery attempt, trapping the session in `MIC_FALLBACK`. Additionally, `RECOVER_TO_VISUALIZER` (`MusicService.kt:351-355`) only stopped `mic` when `settings.source == MusicSource.PHONE`.
+3. **Over-broad deaf-visualizer escalation trigger (`Music.kt:451-456, 487-491, 796`, `MusicCapture.kt:261-264`):**
+   - `isMediaPlaybackUsage()` (`Music.kt:451-456`) and `AudioPlaybackSnapshot.isMediaActive` (`Music.kt:490-491`) treated `USAGE_GAME` and `USAGE_UNKNOWN` alongside `USAGE_MEDIA` and used `isMusicActive == true || hasMediaPlaybackConfig` instead of requiring `isMusicActive == true && hasUsageMediaConfig`.
+   - `VisualizerCapture` (`MusicCapture.kt:261-264`) gated `lastSignalMs` on `snapSilent` (`VISUALIZER_SILENCE_RMS = 0.0006` in `MusicAnalyzer.java:34`) rather than truly ~0 RMS (`<= 0.00005`), and `DeafVisualizerTracker` waited only `6_000L` ms (`Music.kt:796`), allowing quiet passages, muted/non-music streams, and game/notification audio to trigger false "deaf" escalations.
+4. **Silent microphone opening & unconditional `FOREGROUND_SERVICE_TYPE_MICROPHONE` on `source = PHONE` (`Music.kt:477-479`, `MusicCapture.kt:155-171`, `MusicService.kt:99-100, 127-131`, `AndroidManifest.xml:115-118`):**
+   - `allowsDeafVisualizerMicFallback()` (`Music.kt:477-479`) permitted `MIC_FALLBACK` for `MusicSource.PHONE` when `preferPlaybackCapture == false`.
+   - `PcmCapture.mic()` (`MusicCapture.kt:155-171`) had no guard refusing `MusicSource.PHONE`.
+   - `MusicService.onStartCommand` (`MusicService.kt:99-100`) and `MediaProjection.Callback.onStop` (`MusicService.kt:127-131`) unconditionally started/downgraded the foreground service with `FOREGROUND_SERVICE_TYPE_MICROPHONE` because `AndroidManifest.xml:118` declared only `microphone|mediaProjection`.
+
+### Audit & Privacy-First Fix (`1.0.19-dance.9`)
+
+- **AudioRecord & FGS audit:** Confirmed `PcmCapture.mic()` (`MusicCapture.kt`) is the only `AudioRecord(MIC)` creation site in `app/src/main` and `core/src`. `VisualizerCapture` uses `Visualizer(0)` on the output mix (requires `RECORD_AUDIO` permission by Android API contract, does not open the microphone). `ForegroundWatcher` uses `foregroundServiceType="specialUse"`.
+- **`source = PHONE` never opens the mic:** Removed automatic mic fallback for `PHONE` (`allowsDeafVisualizerMicFallback` now allows only `BOTH`), added `PcmCapture.createMicAudioRecord(source)` refusal guard at the single `AudioRecord(MIC)` creation site, added `specialUse` FGS type with `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` on `MusicService`, and dynamically attach `FOREGROUND_SERVICE_TYPE_MICROPHONE` only while the mic is actually open on `MIC` or `BOTH`.
+- **Bounded `source = BOTH` fallback:** Keeps `VisualizerCapture` running alongside `MIC_FALLBACK` for recovery detection and closes/releases `AudioRecord` + drops `FOREGROUND_SERVICE_TYPE_MICROPHONE` within 3 s of media playback stopping, on Visualizer signal returning, on user route change, on session stop, and at a 30-min hard cap. Every mic open/close is logged with its reason, and 5 s status logs now include `mic=open|closed(<reason>)`.
+- **Strict deaf detection:** Requires `isMusicActive == true && hasUsageMediaConfig` (`USAGE_MEDIA` only), 2 watchdog rebuilds, and Visualizer RMS `<= 0.00005` for `> 8 s`.

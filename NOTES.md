@@ -1,7 +1,7 @@
 # HiLight Dance — Music Mode fork of HiLight Studio
 
 Fork of DhananjayBhosale/hilight-studio (MIT) at upstream `d9cf449` (1.0.19-rc.1).
-Branch `music-mode`. Version `1.0.19-dance.8` (versionCode 29). App label "HiLight Dance".
+Branch `music-mode`. Version `1.0.19-dance.9` (versionCode 30). App label "HiLight Dance".
 All Music Mode code is new and written for this fork; nothing was copied from the GPL-3.0
 projects (HilightLink, hilight-plus).
 
@@ -76,11 +76,11 @@ Music Mode drives the Pixel 11 Pro back ring (8 RGB LEDs) from audio:
   degrades UI to "Shizuku stopped — tap to reconnect". `MusicService` and `ForegroundWatcher` guard
   service callbacks and `onTimeout`. **Setup → Testing and diagnostics → Copy debug log** copies
   the last 300 lines of `AppLog` (music, thermal, and Shizuku events; no personal data).
-- **Audio route & silence-freeze recovery (1.0.19-dance.7 / 1.0.19-dance.8, see `ROOTCAUSE.md`)**:
+- **Audio route & silence-freeze recovery (1.0.19-dance.7 / 1.0.19-dance.8 / 1.0.19-dance.9, see `ROOTCAUSE.md`)**:
   - `MusicService` registers an `AudioDeviceCallback` (filtered to real user output sinks: speaker, wired, BT A2DP/LE/SCO, USB, HDMI, dock; ignoring `TYPE_REMOTE_SUBMIX`, `TYPE_TELEPHONY`, `TYPE_BUS`) with a 1 s debounce and 3 s minimum interval between route rebuilds, plus an `AudioPlaybackCallback` + `getActivePlaybackConfigurations()` / `getAudioDevicesForAttributes(USAGE_MEDIA)` diagnostics.
   - `PcmCapture` tracks `readFailed` / `isAlive` and `lastDataMs`; dead `AudioRecord` read threads (`read < 0` / `ERROR_DEAD_OBJECT`) are restarted automatically.
   - Stale captures (no callbacks/PCM for > 1.5 s) decay to silence via `MusicAnalyzer.pushSilence`; `VisualizerCapture` ignores 1-LSB noise below `VISUALIZER_SILENCE_RMS`; phone audio is gated to silence only when both `isMusicActive` and active `USAGE_MEDIA`/`GAME`/`UNKNOWN` playback configurations are inactive for >= 3 s (calling `analyzer.reset()` at most once per silence period).
-  - Deaf-visualizer escalation: if media playback is active and `Visualizer(0)` stays ~zero/flat for > 6 s after 2 rebuilds, `MusicService` escalates to `AudioPlaybackCapture` (if `MediaProjection` is held), automatic `MIC` fallback (if `RECORD_AUDIO` is granted and source allows), or a capture-consent notification (`music_capture`), returning to `Visualizer` once real signal resumes. All thermal, 0.4 brightness cap, privacy, and Shizuku guards remain active.
+  - Deaf-visualizer escalation: if `isMusicActive` is true with an active `USAGE_MEDIA` playback configuration and `Visualizer(0)` stays truly ~0 RMS (`<= 0.00005`) for > 8 s after 2 rebuilds, `MusicService` escalates to `AudioPlaybackCapture` (if `MediaProjection` is held), automatic `MIC` fallback only when `source == BOTH` and `RECORD_AUDIO` is granted (keeping `VisualizerCapture` running alongside and closing/releasing the mic + dropping `FOREGROUND_SERVICE_TYPE_MICROPHONE` within 3 s of media stopping, on Visualizer recovery, on route change, on session stop, or at a 30-min cap), or a capture-consent notification (`music_capture`). `source == PHONE` never opens the microphone (guarded at `PcmCapture.createMicAudioRecord`), and `MusicService` drops to `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` (or `MEDIA_PROJECTION`) whenever the mic is closed. Android's `Visualizer` API itself requires the `RECORD_AUDIO` permission to read the global output mix, even though it does not open the microphone. All thermal, 0.4 brightness cap, privacy, and Shizuku guards remain active.
 - **Privacy rule gate**: every state document carries `selfPackage`; the renderer drops this
   app's own mic/camera app-op activity before privacy rules see it, so Music Mode never trips
   a "microphone in use" rule.
@@ -106,7 +106,7 @@ App:
 - `HiLightUserService.java` — implements it
 - `Music.kt` — NEW: settings, enums, limits, live state
 - `MusicCapture.kt` — NEW: mic / playback-capture (`PcmCapture`) and `VisualizerCapture`
-- `MusicService.kt` — NEW: FGS (microphone|mediaProjection), 30 fps loop, stop rules, logging
+- `MusicService.kt` — NEW: FGS (specialUse|microphone|mediaProjection), 30 fps loop, stop rules, logging
   (dance.2: starts `MusicMedia`, runs shuffle, feeds the palette to the styles)
 - `MusicMedia.kt` — NEW (dance.2): MediaSession watcher + `MusicTrackState` / `MusicTrackKey`
 - `MusicLaunchActivity.kt` — NEW: invisible trampoline (permission, capture consent, FGS start)
@@ -118,16 +118,16 @@ App:
 - `Bridge.kt` — `ambientOverride` / `selfPackage` in the state doc, music endpoint parsing
 - `Backends.kt` — `ShizukuBackend.pushMusicFrame`
 - `MainActivity.kt` — Music tab, `OPEN_MUSIC` intent action
-- `AndroidManifest.xml` — RECORD_AUDIO, MODIFY_AUDIO_SETTINGS, FGS microphone/mediaProjection,
+- `AndroidManifest.xml` — RECORD_AUDIO, MODIFY_AUDIO_SETTINGS, FGS specialUse/microphone/mediaProjection,
   MusicService, MusicLaunchActivity, MusicTile
 - `res/values/strings_music.xml` — NEW (English only), `strings.xml` app name
 - `app/build.gradle.kts` — version bump
 
 Tests (new): `EngineMusicTest` (13), `MusicAnalyzerTest` (14), `MusicStylesTest` (7),
-`MusicFrameServerTest` (5), `MusicSettingsTest` (17), `MusicRecoveryTest` (13), and for dance.2
+`MusicFrameServerTest` (5), `MusicSettingsTest` (17), `MusicRecoveryTest` (19), and for dance.2
 `AlbumPaletteTest` (7), `MusicShuffleTest` (7), `MusicStylesPaletteTest` (7), `MusicTrackStateTest` (8).
-Verification (`1.0.19-dance.8`): `./gradlew :app:testDebugUnitTest :app:build :app:lint` →
-`BUILD SUCCESSFUL`, 55 test suites / 527 tests passed (0 failures, 0 errors, 0 skipped),
+Verification (`1.0.19-dance.9`): `./gradlew :app:testDebugUnitTest :app:build :app:lint` →
+`BUILD SUCCESSFUL`, 55 test suites / 533 tests passed (0 failures, 0 errors, 0 skipped),
 0 lint errors (72 pre-existing warnings, 0 in new/modified code).
 Settings: `rainbow` boolean replaced by `colorSource` (old prefs migrate: rainbow=false →
 Single colour); new `shuffle`, `shuffleStyles`, `shuffleDwellSec`. Strings in `strings_music.xml`.
