@@ -13,7 +13,6 @@ import android.media.audiofx.Visualizer
 import android.media.projection.MediaProjection
 import android.os.SystemClock
 import com.hilight.core.MusicAnalyzer
-import kotlin.math.abs
 
 /**
  * One audio input feeding one [MusicAnalyzer]. Every implementation is defensive: a failure to
@@ -199,11 +198,15 @@ internal class PcmCapture private constructor(
  * global session and not guaranteed to deliver data on every build; the service watches
  * [lastSignalMs] while media is playing and falls back to playback capture when it stays empty.
  */
-internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
+internal class VisualizerCapture(
+    private val ctx: Context,
+    private val isMediaActive: () -> Boolean = {
+        ctx.getSystemService(AudioManager::class.java)?.isMusicActive == true
+    },
+) : MusicCapture {
 
     override val feed = MusicFeed.VISUALIZER
     override val analyzer = MusicAnalyzer(PcmCapture.SAMPLE_RATE)
-    private val audio: AudioManager? = ctx.getSystemService(AudioManager::class.java)
     private val visLock = Any()
     private var visualizer: Visualizer? = null
     @Volatile private var currentScalingMode = Visualizer.SCALING_MODE_NORMALIZED
@@ -254,18 +257,16 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
                         callbacks++
                         val now = SystemClock.elapsedRealtime()
                         lastDataMs = now
-                        // Skip DC/Nyquist (indices 0, 1): an idle mix can carry a DC offset.
-                        var maxAbs = 0
-                        for (i in 2 until fft.size) {
-                            val a = abs(fft[i].toInt())
-                            if (a > maxAbs) maxAbs = a
-                        }
-                        if (maxAbs >= 1) lastSignalMs = now
+                        analyzer.pushVisualizerFft(fft, rate, stepMs)
+                        val snapSilent = analyzer.snapshot().silent
+                        // Ignore 1-LSB idle dither below VISUALIZER_SILENCE_RMS so a deaf Visualizer
+                        // cannot mask itself from the silent-media watchdog.
+                        if (!snapSilent) lastSignalMs = now
                         // Never mutate Visualizer state synchronously on the AudioEffect callback
                         // thread; defer scaling-mode changes to the service loop via pollMaintenance().
                         if (currentScalingMode == Visualizer.SCALING_MODE_AS_PLAYED &&
-                            audio?.isMusicActive == true &&
-                            maxAbs <= 1
+                            isMediaActive() &&
+                            snapSilent
                         ) {
                             if (quietSinceMs == 0L) {
                                 quietSinceMs = now
@@ -276,7 +277,6 @@ internal class VisualizerCapture(private val ctx: Context) : MusicCapture {
                         } else {
                             quietSinceMs = 0L
                         }
-                        analyzer.pushVisualizerFft(fft, rate, stepMs)
                     }
                 },
                 rateMilliHz, false, true,

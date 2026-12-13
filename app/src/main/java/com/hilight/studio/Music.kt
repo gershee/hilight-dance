@@ -1,5 +1,7 @@
 package com.hilight.studio
 
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.os.PowerManager
 import androidx.annotation.StringRes
 import org.json.JSONArray
@@ -384,15 +386,141 @@ internal enum class InputRebuildReason(val logName: String) {
 }
 
 /**
+ * Returns true only for real user-facing audio output sinks (speaker, wired, Bluetooth, USB, HDMI,
+ * dock). Virtual/internal sinks like [AudioDeviceInfo.TYPE_REMOTE_SUBMIX], [AudioDeviceInfo.TYPE_TELEPHONY],
+ * and [AudioDeviceInfo.TYPE_BUS] are ignored so background capture/routing churn never triggers rebuilds.
+ */
+internal fun isUserOutputDeviceType(type: Int): Boolean = when (type) {
+    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE,
+    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+    AudioDeviceInfo.TYPE_LINE_ANALOG,
+    AudioDeviceInfo.TYPE_LINE_DIGITAL,
+    AudioDeviceInfo.TYPE_AUX_LINE,
+    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+    AudioDeviceInfo.TYPE_HEARING_AID,
+    AudioDeviceInfo.TYPE_BLE_HEADSET,
+    AudioDeviceInfo.TYPE_BLE_SPEAKER,
+    AudioDeviceInfo.TYPE_BLE_BROADCAST,
+    AudioDeviceInfo.TYPE_BLE_HEARING_AID,
+    AudioDeviceInfo.TYPE_USB_DEVICE,
+    AudioDeviceInfo.TYPE_USB_ACCESSORY,
+    AudioDeviceInfo.TYPE_USB_HEADSET,
+    AudioDeviceInfo.TYPE_HDMI,
+    AudioDeviceInfo.TYPE_HDMI_ARC,
+    AudioDeviceInfo.TYPE_HDMI_EARC,
+    AudioDeviceInfo.TYPE_DOCK,
+    AudioDeviceInfo.TYPE_DOCK_ANALOG -> true
+    else -> false
+}
+
+/** Privacy-safe label for an [AudioDeviceInfo] type code (no device names or addresses). */
+internal fun audioDeviceTypeLabel(type: Int): String = when (type) {
+    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "1:EARPIECE"
+    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "2:SPEAKER"
+    AudioDeviceInfo.TYPE_WIRED_HEADSET -> "3:WIRED_HEADSET"
+    AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "4:WIRED_HP"
+    AudioDeviceInfo.TYPE_LINE_ANALOG -> "5:LINE_ANALOG"
+    AudioDeviceInfo.TYPE_LINE_DIGITAL -> "6:LINE_DIGITAL"
+    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "7:BT_SCO"
+    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "8:BT_A2DP"
+    AudioDeviceInfo.TYPE_HDMI -> "9:HDMI"
+    AudioDeviceInfo.TYPE_HDMI_ARC -> "10:HDMI_ARC"
+    AudioDeviceInfo.TYPE_USB_DEVICE -> "11:USB_DEV"
+    AudioDeviceInfo.TYPE_USB_ACCESSORY -> "12:USB_ACC"
+    AudioDeviceInfo.TYPE_DOCK -> "13:DOCK"
+    AudioDeviceInfo.TYPE_TELEPHONY -> "18:TELEPHONY"
+    AudioDeviceInfo.TYPE_AUX_LINE -> "19:AUX_LINE"
+    AudioDeviceInfo.TYPE_BUS -> "21:BUS"
+    AudioDeviceInfo.TYPE_USB_HEADSET -> "22:USB_HEADSET"
+    AudioDeviceInfo.TYPE_HEARING_AID -> "23:HEARING_AID"
+    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> "24:SPEAKER_SAFE"
+    AudioDeviceInfo.TYPE_REMOTE_SUBMIX -> "25:REMOTE_SUBMIX"
+    AudioDeviceInfo.TYPE_BLE_HEADSET -> "26:BLE_HEADSET"
+    AudioDeviceInfo.TYPE_BLE_SPEAKER -> "27:BLE_SPEAKER"
+    AudioDeviceInfo.TYPE_HDMI_EARC -> "29:HDMI_EARC"
+    AudioDeviceInfo.TYPE_BLE_BROADCAST -> "30:BLE_BCAST"
+    AudioDeviceInfo.TYPE_DOCK_ANALOG -> "31:DOCK_ANALOG"
+    AudioDeviceInfo.TYPE_BLE_HEARING_AID -> "33:BLE_HA"
+    else -> type.toString()
+}
+
+/** Usages representing music/media/game playback that should keep phone-audio mode active. */
+internal fun isMediaPlaybackUsage(usage: Int): Boolean = when (usage) {
+    AudioAttributes.USAGE_MEDIA,
+    AudioAttributes.USAGE_GAME,
+    AudioAttributes.USAGE_UNKNOWN -> true
+    else -> false
+}
+
+/** Privacy-safe label for an [AudioAttributes] usage constant. */
+internal fun audioUsageLabel(usage: Int): String = when (usage) {
+    AudioAttributes.USAGE_UNKNOWN -> "UNKNOWN"
+    AudioAttributes.USAGE_MEDIA -> "MEDIA"
+    AudioAttributes.USAGE_VOICE_COMMUNICATION -> "VOICE"
+    AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING -> "VOICE_SIG"
+    AudioAttributes.USAGE_ALARM -> "ALARM"
+    AudioAttributes.USAGE_NOTIFICATION -> "NOTIF"
+    AudioAttributes.USAGE_NOTIFICATION_RINGTONE -> "RINGTONE"
+    AudioAttributes.USAGE_NOTIFICATION_EVENT -> "NOTIF_EVT"
+    AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY -> "A11Y"
+    AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE -> "NAV"
+    AudioAttributes.USAGE_ASSISTANCE_SONIFICATION -> "SONIF"
+    AudioAttributes.USAGE_GAME -> "GAME"
+    AudioAttributes.USAGE_ASSISTANT -> "ASSIST"
+    else -> usage.toString()
+}
+
+/** Whether [settings] allows automatic microphone fallback if the system Visualizer goes deaf. */
+internal fun allowsDeafVisualizerMicFallback(settings: MusicSettings): Boolean =
+    settings.source == MusicSource.BOTH ||
+        (settings.source == MusicSource.PHONE && !settings.preferPlaybackCapture)
+
+/** Privacy-safe snapshot of AudioManager playback & routing state for gating and diagnostics. */
+internal data class AudioPlaybackSnapshot(
+    val isMusicActive: Boolean?,
+    val activePlaybackUsages: List<Int>,
+    val mediaRouteDeviceTypes: List<Int> = emptyList(),
+) {
+    val hasMediaPlaybackConfig: Boolean
+        get() = activePlaybackUsages.any(::isMediaPlaybackUsage)
+
+    val isMediaActive: Boolean
+        get() = isMusicActive == true || hasMediaPlaybackConfig
+
+    fun musicActiveStr(): String = isMusicActive?.toString() ?: "unknown"
+
+    fun playbacksSummary(): String = if (activePlaybackUsages.isEmpty()) {
+        "0/none"
+    } else {
+        "${activePlaybackUsages.size}/${activePlaybackUsages.joinToString(",", transform = ::audioUsageLabel)}"
+    }
+
+    fun routeSummary(): String = if (mediaRouteDeviceTypes.isEmpty()) {
+        "none"
+    } else {
+        mediaRouteDeviceTypes.joinToString(",", transform = ::audioDeviceTypeLabel)
+    }
+
+    fun diagFields(): String =
+        "musicActive=${musicActiveStr()} playbacks=${playbacksSummary()} route=${routeSummary()}"
+}
+
+/**
  * Pure recovery & staleness state machine for [MusicService]:
- * - debounces output route changes ([ROUTE_DEBOUNCE_MS]) before rebuilding inputs,
+ * - debounces real user output route changes ([ROUTE_DEBOUNCE_MS]) and caps rebuild frequency
+ *   ([ROUTE_MIN_INTERVAL_MS]),
  * - restarts dead captures or inputs stuck silent while media plays ([WATCHDOG_SILENT_MS]) with
  *   backoff ([WATCHDOG_BACKOFF_MS]),
  * - detects stale analyzer feeds ([ANALYZER_STALE_MS]) and inactive phone playback
- *   ([PHONE_INACTIVE_SILENCE_MS]) so the ring never freezes lit during silence.
+ *   ([PHONE_INACTIVE_SILENCE_MS], gated only when both `isMusicActive` and media playback configs
+ *   are inactive) so the ring never freezes lit during silence without false-gating offloaded audio.
  */
 internal class MusicInputRecovery(
     private val routeDebounceMs: Long = ROUTE_DEBOUNCE_MS,
+    private val routeMinIntervalMs: Long = ROUTE_MIN_INTERVAL_MS,
     private val watchdogSilentMs: Long = WATCHDOG_SILENT_MS,
     private val watchdogBackoffMs: Long = WATCHDOG_BACKOFF_MS,
     private val dataStaleMs: Long = ANALYZER_STALE_MS,
@@ -400,14 +528,26 @@ internal class MusicInputRecovery(
 ) {
     private val lock = Any()
     private var pendingRouteChangeAtMs = -1L
+    private var lastRouteRebuildMs = Long.MIN_VALUE
     private var lastWatchdogOrDeadRebuildMs = Long.MIN_VALUE
     private var phoneInactiveSinceMs = -1L
+    private var phoneAnalyzerResetInSilence = false
 
     /** Records an output route change; repeated events within the debounce window reset the timer. */
     fun onOutputRouteChanged(nowMs: Long) {
         synchronized(lock) {
             pendingRouteChangeAtMs = nowMs
         }
+    }
+
+    /**
+     * Filters an audio output device add/remove event and schedules a route rebuild only for real
+     * user-facing output sinks. Returns true if the event was accepted.
+     */
+    fun onOutputDeviceEvent(nowMs: Long, isSink: Boolean, deviceType: Int): Boolean {
+        if (!isSink || !isUserOutputDeviceType(deviceType)) return false
+        onOutputRouteChanged(nowMs)
+        return true
     }
 
     /** True when the capture has died or produced no chunks/callbacks for longer than [dataStaleMs]. */
@@ -418,12 +558,17 @@ internal class MusicInputRecovery(
     }
 
     /**
-     * True once [isMusicActive] has remained false for at least [phoneInactiveSilenceMs].
-     * Null (AudioManager unavailable) or true resets the timer.
+     * True once [isMusicActive] has remained false AND [hasActiveMediaPlayback] has remained false
+     * for at least [phoneInactiveSilenceMs]. Null [isMusicActive] or any active media playback
+     * resets the timer.
      */
-    fun isPhoneInactiveSilent(nowMs: Long, isMusicActive: Boolean?): Boolean {
+    fun isPhoneInactiveSilent(
+        nowMs: Long,
+        isMusicActive: Boolean?,
+        hasActiveMediaPlayback: Boolean = false,
+    ): Boolean {
         synchronized(lock) {
-            if (isMusicActive != false) {
+            if (isMusicActive != false || hasActiveMediaPlayback) {
                 phoneInactiveSinceMs = -1L
                 return false
             }
@@ -433,8 +578,27 @@ internal class MusicInputRecovery(
     }
 
     /**
+     * Ensures `analyzer.reset()` is called at most once per silence period even if [isMusicActive]
+     * flaps without real audio returning. Re-arms only once [phoneSnapSilent] clears.
+     */
+    fun consumePhoneSilenceReset(phoneInactiveSilent: Boolean, phoneSnapSilent: Boolean): Boolean {
+        synchronized(lock) {
+            if (phoneInactiveSilent) {
+                if (phoneAnalyzerResetInSilence) return false
+                phoneAnalyzerResetInSilence = true
+                return true
+            }
+            if (!phoneSnapSilent) {
+                phoneAnalyzerResetInSilence = false
+            }
+            return false
+        }
+    }
+
+    /**
      * Returns an [InputRebuildReason] when inputs should be rebuilt right now, or null otherwise.
-     * Route changes bypass watchdog backoff; dead-input and silent-media rebuilds obey [watchdogBackoffMs].
+     * Route changes obey [routeMinIntervalMs] (>= 3 s between rebuilds); dead-input and silent-media
+     * rebuilds obey [watchdogBackoffMs].
      */
     fun pollRebuild(
         nowMs: Long,
@@ -443,12 +607,17 @@ internal class MusicInputRecovery(
         currentLastSignalMs: Long,
         currentStartedMs: Long,
         hasCurrentInput: Boolean,
+        suppressSilentWatchdog: Boolean = false,
     ): InputRebuildReason? {
         synchronized(lock) {
             val routeAt = pendingRouteChangeAtMs
             if (routeAt >= 0L) {
-                if (nowMs - routeAt >= routeDebounceMs) {
+                val debounced = nowMs - routeAt >= routeDebounceMs
+                val rateClear = lastRouteRebuildMs == Long.MIN_VALUE ||
+                    nowMs - lastRouteRebuildMs >= routeMinIntervalMs
+                if (debounced && rateClear) {
                     pendingRouteChangeAtMs = -1L
+                    lastRouteRebuildMs = nowMs
                     lastWatchdogOrDeadRebuildMs = nowMs
                     return InputRebuildReason.ROUTE_CHANGE
                 }
@@ -461,7 +630,7 @@ internal class MusicInputRecovery(
                 lastWatchdogOrDeadRebuildMs = nowMs
                 return InputRebuildReason.DEAD_INPUT
             }
-            if (isMusicActive) {
+            if (isMusicActive && !suppressSilentWatchdog) {
                 val ref = maxOf(currentLastSignalMs, currentStartedMs)
                 if (!hasCurrentInput || (ref > 0L && nowMs - ref > watchdogSilentMs)) {
                     lastWatchdogOrDeadRebuildMs = nowMs
@@ -474,9 +643,156 @@ internal class MusicInputRecovery(
 
     companion object {
         const val ROUTE_DEBOUNCE_MS = 1_000L
+        const val ROUTE_MIN_INTERVAL_MS = 3_000L
         const val WATCHDOG_SILENT_MS = 4_000L
         const val WATCHDOG_BACKOFF_MS = 10_000L
         const val ANALYZER_STALE_MS = 1_500L
         const val PHONE_INACTIVE_SILENCE_MS = 3_000L
+    }
+}
+
+internal enum class DeafVisualizerMode(val logName: String) {
+    NORMAL("none"),
+    PLAYBACK_CAPTURE("playback-capture"),
+    MIC_FALLBACK("mic"),
+    NOTIFY_CAPTURE("notify"),
+}
+
+internal enum class DeafVisualizerTransition {
+    NONE,
+    ESCALATE_PLAYBACK_CAPTURE,
+    ESCALATE_MIC_FALLBACK,
+    ESCALATE_NOTIFY_CAPTURE,
+    RECOVER_TO_VISUALIZER,
+}
+
+/**
+ * Escalates away from a deaf session-0 [VisualizerCapture] after [requiredRebuilds] silent watchdog
+ * rebuilds plus [silentAfterRebuildsMs] of flat/zero output while media playback is active:
+ * (i) `AudioPlaybackCapture` if a `MediaProjection` is held,
+ * (ii) automatic microphone fallback if `RECORD_AUDIO` is granted and settings allow,
+ * (iii) otherwise a one-shot capture-consent notification.
+ * Automatically returns to Visualizer as soon as it delivers real signal again.
+ */
+internal class DeafVisualizerTracker(
+    private val requiredRebuilds: Int = REQUIRED_REBUILDS,
+    private val silentAfterRebuildsMs: Long = SILENT_AFTER_REBUILDS_MS,
+) {
+    var mode: DeafVisualizerMode = DeafVisualizerMode.NORMAL
+        private set
+    var rebuildsWithoutSignal: Int = 0
+        private set
+    private var silentSinceMs: Long = -1L
+    private var escalatedAtMs: Long = -1L
+    private var lastSeenVisualizerSignalMs: Long = 0L
+
+    fun onVisualizerRebuilt(nowMs: Long) {
+        if (mode != DeafVisualizerMode.NORMAL) return
+        rebuildsWithoutSignal++
+        silentSinceMs = -1L
+        lastSeenVisualizerSignalMs = 0L
+        escalatedAtMs = -1L
+        if (nowMs < 0L) silentSinceMs = -1L
+    }
+
+    fun onUserRouteChanged() = resetToNormal()
+
+    fun onSourceOrPreferenceChanged() = resetToNormal()
+
+    fun onProjectionGranted() {
+        if (mode == DeafVisualizerMode.MIC_FALLBACK || mode == DeafVisualizerMode.NOTIFY_CAPTURE) {
+            mode = DeafVisualizerMode.PLAYBACK_CAPTURE
+            silentSinceMs = -1L
+        }
+    }
+
+    fun onMicFallbackStartFailed(): DeafVisualizerTransition {
+        if (mode != DeafVisualizerMode.MIC_FALLBACK) return DeafVisualizerTransition.NONE
+        mode = DeafVisualizerMode.NOTIFY_CAPTURE
+        return DeafVisualizerTransition.ESCALATE_NOTIFY_CAPTURE
+    }
+
+    fun update(
+        nowMs: Long,
+        visualizerPresent: Boolean,
+        mediaPlaybackActive: Boolean,
+        visualizerLastSignalMs: Long,
+        hasProjection: Boolean,
+        hasRecordAudio: Boolean,
+        sourceAllowsMicFallback: Boolean,
+    ): DeafVisualizerTransition {
+        when (mode) {
+            DeafVisualizerMode.MIC_FALLBACK,
+            DeafVisualizerMode.NOTIFY_CAPTURE -> {
+                if (visualizerPresent && visualizerLastSignalMs > escalatedAtMs) {
+                    resetToNormal(lastSignalMs = visualizerLastSignalMs)
+                    return DeafVisualizerTransition.RECOVER_TO_VISUALIZER
+                }
+                if (mode == DeafVisualizerMode.NOTIFY_CAPTURE && hasProjection) {
+                    mode = DeafVisualizerMode.PLAYBACK_CAPTURE
+                    escalatedAtMs = nowMs
+                    return DeafVisualizerTransition.ESCALATE_PLAYBACK_CAPTURE
+                }
+                return DeafVisualizerTransition.NONE
+            }
+            DeafVisualizerMode.PLAYBACK_CAPTURE -> {
+                if (!hasProjection) {
+                    resetToNormal()
+                    return DeafVisualizerTransition.RECOVER_TO_VISUALIZER
+                }
+                return DeafVisualizerTransition.NONE
+            }
+            DeafVisualizerMode.NORMAL -> {
+                if (!visualizerPresent) {
+                    silentSinceMs = -1L
+                    return DeafVisualizerTransition.NONE
+                }
+                if (visualizerLastSignalMs > lastSeenVisualizerSignalMs) {
+                    lastSeenVisualizerSignalMs = visualizerLastSignalMs
+                    rebuildsWithoutSignal = 0
+                    silentSinceMs = -1L
+                    return DeafVisualizerTransition.NONE
+                }
+                if (!mediaPlaybackActive || rebuildsWithoutSignal < requiredRebuilds) {
+                    silentSinceMs = -1L
+                    return DeafVisualizerTransition.NONE
+                }
+                if (silentSinceMs < 0L) {
+                    silentSinceMs = nowMs
+                    return DeafVisualizerTransition.NONE
+                }
+                if (nowMs - silentSinceMs > silentAfterRebuildsMs) {
+                    escalatedAtMs = nowMs
+                    return when {
+                        hasProjection -> {
+                            mode = DeafVisualizerMode.PLAYBACK_CAPTURE
+                            DeafVisualizerTransition.ESCALATE_PLAYBACK_CAPTURE
+                        }
+                        hasRecordAudio && sourceAllowsMicFallback -> {
+                            mode = DeafVisualizerMode.MIC_FALLBACK
+                            DeafVisualizerTransition.ESCALATE_MIC_FALLBACK
+                        }
+                        else -> {
+                            mode = DeafVisualizerMode.NOTIFY_CAPTURE
+                            DeafVisualizerTransition.ESCALATE_NOTIFY_CAPTURE
+                        }
+                    }
+                }
+                return DeafVisualizerTransition.NONE
+            }
+        }
+    }
+
+    private fun resetToNormal(lastSignalMs: Long = 0L) {
+        mode = DeafVisualizerMode.NORMAL
+        rebuildsWithoutSignal = 0
+        silentSinceMs = -1L
+        escalatedAtMs = -1L
+        lastSeenVisualizerSignalMs = lastSignalMs
+    }
+
+    companion object {
+        const val REQUIRED_REBUILDS = 2
+        const val SILENT_AFTER_REBUILDS_MS = 6_000L
     }
 }
