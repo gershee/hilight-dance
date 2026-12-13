@@ -10,9 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
@@ -62,9 +64,18 @@ class MusicService : Service() {
     @Volatile private var thermalDimmed = false
 
     private val recovery = MusicInputRecovery()
+    private val deafVisualizer = DeafVisualizerTracker()
     private var audioManager: AudioManager? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
+    private var audioPlaybackCallback: AudioManager.AudioPlaybackCallback? = null
     private val knownSinkIds = mutableSetOf<Int>()
+    @Volatile private var cachedPlaybackUsages: List<Int> = emptyList()
+    @Volatile private var cachedMediaRouteTypes: List<Int> = emptyList()
+    private var lastDiagRefreshMs = 0L
+    private val mediaAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -125,6 +136,8 @@ class MusicService : Service() {
                     }, main)
                 }.onFailure { AppLog.w(TAG, "registerCallback failed", it) }
                 projection = p
+                deafVisualizer.onProjectionGranted()
+                cancelCaptureOfferNotification()
                 // Force the loop to rebuild the phone input around the new projection.
                 configuredSource = null
                 AppLog.i(TAG, "media projection granted for playback capture")
@@ -139,6 +152,7 @@ class MusicService : Service() {
             // Device already SEVERE or worse before loop starts.
             return START_NOT_STICKY
         }
+        registerAudioPlaybackCallback()
         registerAudioDeviceCallback()
         if (loop == null) {
             stopping = false
@@ -163,6 +177,8 @@ class MusicService : Service() {
         stopping = true
         runCatching { unregisterThermalGuard() }
         runCatching { unregisterAudioDeviceCallback() }
+        runCatching { unregisterAudioPlaybackCallback() }
+        runCatching { cancelCaptureOfferNotification() }
         runCatching { loop?.interrupt() }
         runCatching { loop?.join(1_000) }
         loop = null
@@ -205,9 +221,11 @@ class MusicService : Service() {
         var fpsCount = 0
         var fps = 0
         var lastResult = MusicLink.Result.INACTIVE
-        val audio = getSystemService(AudioManager::class.java)
+        val audio = ensureAudioManager()
         var rebuildAllPending = false
-        var visualizerWatchdogTrips = 0
+        var rebuildLogReason = "initial"
+        var lastRequestedSource: MusicSource? = null
+        var lastRequestedPreferPlayback = false
         var prevFrameStart = t0
         var staleDataLogged = false
         var phoneGatedLogged = false
@@ -219,6 +237,18 @@ class MusicService : Service() {
                 prevFrameStart = frameStart
                 val settings = store.music.value
 
+                if (lastRequestedSource != null &&
+                    (lastRequestedSource != settings.source ||
+                        lastRequestedPreferPlayback != settings.preferPlaybackCapture)
+                ) {
+                    deafVisualizer.onSourceOrPreferenceChanged()
+                    cancelCaptureOfferNotification()
+                    visualizerFailed = false
+                    rebuildLogReason = "source/preference changed"
+                }
+                lastRequestedSource = settings.source
+                lastRequestedPreferPlayback = settings.preferPlaybackCapture
+
                 if (configuredSource != settings.source ||
                     configuredPreferPlayback != settings.preferPlaybackCapture ||
                     rebuildAllPending
@@ -228,12 +258,23 @@ class MusicService : Service() {
                     if (configuredPreferPlayback && !settings.preferPlaybackCapture) {
                         visualizerFailed = false
                     }
-                    var configured = configureInputs(settings, rebuildAll = forceAll)
+                    val diagSnap = readPlaybackSnapshot(audio, forceRefresh = true)
+                    var configured = configureInputs(
+                        settings,
+                        rebuildAll = forceAll,
+                        reason = rebuildLogReason,
+                        diagSnap = diagSnap,
+                    )
                     if (!configured && started && !stopping) {
                         // Audio HAL route transitions can briefly fail capture open; retry once.
                         Thread.sleep(500L)
                         if (!stopping) {
-                            configured = configureInputs(settings, rebuildAll = true)
+                            configured = configureInputs(
+                                settings,
+                                rebuildAll = true,
+                                reason = "$rebuildLogReason retry",
+                                diagSnap = readPlaybackSnapshot(audio, forceRefresh = true),
+                            )
                         }
                     }
                     if (!configured) {
@@ -242,13 +283,80 @@ class MusicService : Service() {
                     }
                     current = null
                     staleDataLogged = false
+                    rebuildLogReason = "reconfigured"
                 }
                 if (!started) {
                     started = true
                     main.post { if (!stopping) store.onMusicServiceStarted() }
                 }
 
-                val activeMedia = audio?.isMusicActive == true
+                val playbackSnap = readPlaybackSnapshot(audio)
+                val activeMedia = playbackSnap.isMediaActive
+                val hasRecordAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                when (
+                    deafVisualizer.update(
+                        nowMs = frameStart,
+                        visualizerPresent = phone is VisualizerCapture,
+                        mediaPlaybackActive = activeMedia,
+                        visualizerLastSignalMs = (phone as? VisualizerCapture)?.lastSignalMs ?: 0L,
+                        hasProjection = projection != null,
+                        hasRecordAudio = hasRecordAudio,
+                        sourceAllowsMicFallback = allowsDeafVisualizerMicFallback(settings),
+                    )
+                ) {
+                    DeafVisualizerTransition.ESCALATE_PLAYBACK_CAPTURE -> {
+                        val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
+                        AppLog.i(TAG, "deaf visualizer: escalating to playback capture (${freshSnap.diagFields()})")
+                        visualizerFailed = true
+                        cancelCaptureOfferNotification()
+                        rebuildLogReason = "deaf visualizer -> playback capture"
+                        rebuildAllPending = true
+                        configuredSource = null
+                        continue
+                    }
+                    DeafVisualizerTransition.ESCALATE_MIC_FALLBACK -> {
+                        val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
+                        AppLog.i(TAG, "deaf visualizer: falling back to mic input (${freshSnap.diagFields()})")
+                        if (mic == null || mic?.isAlive == false) {
+                            mic?.stop()
+                            mic = PcmCapture.mic(this).takeIf { it.start() }
+                        }
+                        if (mic == null) {
+                            deafVisualizer.onMicFallbackStartFailed()
+                            AppLog.w(
+                                TAG,
+                                "deaf visualizer: mic fallback unavailable; offering playback capture (${freshSnap.diagFields()})",
+                            )
+                            postCaptureOfferNotification()
+                        } else {
+                            current = mic
+                        }
+                    }
+                    DeafVisualizerTransition.ESCALATE_NOTIFY_CAPTURE -> {
+                        val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
+                        AppLog.i(TAG, "deaf visualizer: offering playback capture notification (${freshSnap.diagFields()})")
+                        postCaptureOfferNotification()
+                    }
+                    DeafVisualizerTransition.RECOVER_TO_VISUALIZER -> {
+                        val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
+                        AppLog.i(TAG, "deaf visualizer recovered: returning to Visualizer (${freshSnap.diagFields()})")
+                        cancelCaptureOfferNotification()
+                        if (phone !is VisualizerCapture) {
+                            visualizerFailed = false
+                            rebuildLogReason = "deaf visualizer -> visualizer"
+                            rebuildAllPending = true
+                            configuredSource = null
+                            continue
+                        } else if (settings.source == MusicSource.PHONE) {
+                            mic?.stop()
+                            mic = null
+                            current = phone
+                        }
+                    }
+                    DeafVisualizerTransition.NONE -> Unit
+                }
+
                 val deadMic = mic?.isAlive == false
                 val deadPhone = phone?.isAlive == false
                 val currentForWatchdog = current ?: phone ?: mic
@@ -259,37 +367,40 @@ class MusicService : Service() {
                     currentLastSignalMs = currentForWatchdog?.lastSignalMs ?: 0L,
                     currentStartedMs = currentForWatchdog?.startedMs ?: 0L,
                     hasCurrentInput = currentForWatchdog != null,
+                    suppressSilentWatchdog = deafVisualizer.mode != DeafVisualizerMode.NORMAL,
                 )
                 if (rebuildReason != null) {
-                    if (rebuildReason == InputRebuildReason.SILENT_WATCHDOG &&
-                        phone is VisualizerCapture && projection != null && !visualizerFailed
-                    ) {
-                        AppLog.i(TAG, "input recovery (${rebuildReason.logName}): switching visualizer to playback capture")
-                        visualizerFailed = true
-                    } else {
-                        if (rebuildReason == InputRebuildReason.SILENT_WATCHDOG && phone is VisualizerCapture) {
-                            visualizerWatchdogTrips++
-                        } else if (rebuildReason == InputRebuildReason.ROUTE_CHANGE) {
-                            visualizerWatchdogTrips = 0
+                    val freshSnap = readPlaybackSnapshot(audio, forceRefresh = true)
+                    when (rebuildReason) {
+                        InputRebuildReason.ROUTE_CHANGE -> {
+                            deafVisualizer.onUserRouteChanged()
+                            cancelCaptureOfferNotification()
+                            visualizerFailed = false
                         }
-                        AppLog.i(
-                            TAG,
-                            "input recovery (${rebuildReason.logName}): rebuilding inputs " +
-                                "(feed=${currentForWatchdog?.feed}, micDead=$deadMic, phoneDead=$deadPhone)",
-                        )
+                        InputRebuildReason.SILENT_WATCHDOG -> {
+                            if (phone is VisualizerCapture) {
+                                deafVisualizer.onVisualizerRebuilt(frameStart)
+                            }
+                        }
+                        InputRebuildReason.DEAD_INPUT -> Unit
                     }
+                    AppLog.i(
+                        TAG,
+                        "input recovery (${rebuildReason.logName}): rebuilding inputs " +
+                            "(feed=${currentForWatchdog?.feed}, micDead=$deadMic, phoneDead=$deadPhone, ${freshSnap.diagFields()})",
+                    )
+                    rebuildLogReason = rebuildReason.logName
                     rebuildAllPending = true
                     configuredSource = null
                     continue
                 }
 
                 val vis = phone as? VisualizerCapture
-                if (vis != null && vis.lastSignalMs > 0L) {
-                    visualizerWatchdogTrips = 0
-                }
-                val visualizerSilent = vis != null && activeMedia &&
-                    (frameStart - maxOf(vis.lastSignalMs, vis.startedMs) > VISUALIZER_SILENT_MS ||
-                        (vis.lastSignalMs == 0L && visualizerWatchdogTrips > 0))
+                val visualizerSilent = deafVisualizer.mode == DeafVisualizerMode.NOTIFY_CAPTURE ||
+                    deafVisualizer.mode == DeafVisualizerMode.MIC_FALLBACK ||
+                    (vis != null && activeMedia &&
+                        (frameStart - maxOf(vis.lastSignalMs, vis.startedMs) > VISUALIZER_SILENT_MS ||
+                            (vis.lastSignalMs == 0L && deafVisualizer.rebuildsWithoutSignal > 0)))
                 val micInput = mic
                 val micBlocked = micInput != null &&
                     frameStart - maxOf(micInput.lastSignalMs, micInput.startedMs) > MIC_ZERO_MS
@@ -299,14 +410,14 @@ class MusicService : Service() {
                     it.analyzer.setSensitivity(settings.sensitivity.toDouble())
                     it.analyzer.setSmoothing(settings.smoothing.toDouble())
                 }
-                var anyStale = false
+                var currentStale = false
                 listOfNotNull(mic, phone).forEach { cap ->
                     if (recovery.isDataStale(frameStart, cap.isAlive, cap.lastDataMs, cap.startedMs)) {
                         cap.analyzer.pushSilence(loopDtMs)
-                        anyStale = true
+                        if (cap === current || current == null) currentStale = true
                     }
                 }
-                if (anyStale) {
+                if (currentStale) {
                     if (!staleDataLogged) {
                         staleDataLogged = true
                         AppLog.i(
@@ -320,22 +431,34 @@ class MusicService : Service() {
                 }
 
                 val phoneInactiveSilent = phone != null &&
-                    recovery.isPhoneInactiveSilent(frameStart, audio?.isMusicActive)
+                    recovery.isPhoneInactiveSilent(
+                        frameStart,
+                        playbackSnap.isMusicActive,
+                        playbackSnap.hasMediaPlaybackConfig,
+                    )
+                val phoneSnapSilent = phone?.analyzer?.snapshot()?.silent ?: true
+                if (recovery.consumePhoneSilenceReset(phoneInactiveSilent, phoneSnapSilent)) {
+                    phone?.analyzer?.reset()
+                }
                 if (phoneInactiveSilent) {
                     if (!phoneGatedLogged) {
                         phoneGatedLogged = true
-                        phone?.analyzer?.reset()
                         AppLog.i(
                             TAG,
                             "phone audio inactive (>=${MusicInputRecovery.PHONE_INACTIVE_SILENCE_MS}ms); " +
-                                "gating phone input to silence",
+                                "gating phone input to silence (${playbackSnap.diagFields()})",
                         )
                     }
                 } else {
                     phoneGatedLogged = false
                 }
 
-                current = pickInput(settings.source, current, phoneGatedSilent = phoneInactiveSilent)
+                current = pickInput(
+                    settings.source,
+                    current,
+                    phoneGatedSilent = phoneInactiveSilent,
+                    forceMicFallback = deafVisualizer.mode == DeafVisualizerMode.MIC_FALLBACK,
+                )
                 val snap = if (phoneInactiveSilent && current === phone) {
                     MusicAnalyzer.Snapshot.silence()
                 } else {
@@ -345,7 +468,7 @@ class MusicService : Service() {
                 val now = SystemClock.elapsedRealtime()
                 val cur = current
                 val playbackBlocked = cur?.feed == MusicFeed.PLAYBACK_CAPTURE &&
-                    audio?.isMusicActive == true &&
+                    activeMedia &&
                     now - maxOf(cur.lastSignalMs, cur.startedMs) >= PLAYBACK_BLOCKED_MS
                 val track = trackState.view()
                 val styleKey = if (settings.shuffle) {
@@ -429,6 +552,7 @@ class MusicService : Service() {
                     lastLogMs = now
                     val remStr = if (settings.alwaysOn) "always-on" else "${store.musicRemainingMs() / 1000}s"
                     val silenceStr = if (settings.silenceStop) "${settings.silenceStopSec}s" else "off"
+                    val logSnap = readPlaybackSnapshot(audio, forceRefresh = true)
                     AppLog.i(
                         TAG,
                         "fps=$fps feed=${current?.feed} link=${lastResult.code} ok=$okFrames/$frames " +
@@ -438,7 +562,7 @@ class MusicService : Service() {
                             snap.levels.joinToString(",") { "%.2f".format(it) } +
                             " visSilent=$visualizerSilent micZeros=$micBlocked " +
                             "playbackBlocked=$playbackBlocked thermalDim=$thermalDimmed " +
-                            "remaining=$remStr",
+                            "${logSnap.diagFields()} fallback=${deafVisualizer.mode.logName} remaining=$remStr",
                     )
                 }
 
@@ -458,8 +582,14 @@ class MusicService : Service() {
     }
 
     /** (Re)builds the inputs for [settings]. Returns false only when nothing at all could start. */
-    private fun configureInputs(settings: MusicSettings, rebuildAll: Boolean = false): Boolean {
-        val wantMic = settings.source != MusicSource.PHONE
+    private fun configureInputs(
+        settings: MusicSettings,
+        rebuildAll: Boolean = false,
+        reason: String = "initial",
+        diagSnap: AudioPlaybackSnapshot = readPlaybackSnapshot(audioManager),
+    ): Boolean {
+        val wantMic = settings.source != MusicSource.PHONE ||
+            deafVisualizer.mode == DeafVisualizerMode.MIC_FALLBACK
         val wantPhone = settings.source != MusicSource.MIC
         if (!wantMic || rebuildAll || mic?.isAlive == false) {
             mic?.stop()
@@ -479,7 +609,8 @@ class MusicService : Service() {
                 if (phone == null) AppLog.w(TAG, "playback capture could not start")
             }
             if (phone == null) {
-                phone = VisualizerCapture(this).takeIf { it.start() }
+                phone = VisualizerCapture(this) { readPlaybackSnapshot(audioManager).isMediaActive }
+                    .takeIf { it.start() }
                 if (phone == null) {
                     visualizerFailed = true
                     AppLog.w(TAG, "visualizer could not start" +
@@ -492,7 +623,11 @@ class MusicService : Service() {
         }
         configuredSource = settings.source
         configuredPreferPlayback = settings.preferPlaybackCapture
-        AppLog.i(TAG, "inputs: mic=${mic?.feed} phone=${phone?.feed} (source ${settings.source.key})")
+        AppLog.i(
+            TAG,
+            "inputs ($reason): mic=${mic?.feed} phone=${phone?.feed} " +
+                "(source ${settings.source.key}, ${diagSnap.diagFields()})",
+        )
         return mic != null || phone != null
     }
 
@@ -506,9 +641,11 @@ class MusicService : Service() {
         source: MusicSource,
         current: MusicCapture?,
         phoneGatedSilent: Boolean = false,
+        forceMicFallback: Boolean = false,
     ): MusicCapture? {
         val m = mic
         val p = phone
+        if (forceMicFallback && m != null) return m
         return when (source) {
             MusicSource.MIC -> m
             MusicSource.PHONE -> p
@@ -547,29 +684,86 @@ class MusicService : Service() {
         store.stopMusic(reason)
     }
 
+    private fun ensureAudioManager(): AudioManager? =
+        audioManager ?: getSystemService(AudioManager::class.java)?.also { audioManager = it }
+
+    private fun refreshAudioDiagnostics(am: AudioManager?) {
+        if (am == null) return
+        lastDiagRefreshMs = SystemClock.elapsedRealtime()
+        runCatching {
+            cachedMediaRouteTypes = am.getAudioDevicesForAttributes(mediaAttributes).map { it.type }
+        }
+        runCatching {
+            cachedPlaybackUsages = am.activePlaybackConfigurations.map { it.audioAttributes.usage }
+        }
+    }
+
+    private fun readPlaybackSnapshot(am: AudioManager?, forceRefresh: Boolean = false): AudioPlaybackSnapshot {
+        val now = SystemClock.elapsedRealtime()
+        if (forceRefresh || audioPlaybackCallback == null || now - lastDiagRefreshMs >= DIAG_REFRESH_MS) {
+            refreshAudioDiagnostics(am)
+        }
+        val musicActive = am?.let { runCatching { it.isMusicActive }.getOrNull() }
+        return AudioPlaybackSnapshot(
+            isMusicActive = musicActive,
+            activePlaybackUsages = cachedPlaybackUsages,
+            mediaRouteDeviceTypes = cachedMediaRouteTypes,
+        )
+    }
+
+    private fun registerAudioPlaybackCallback() {
+        if (audioPlaybackCallback != null) return
+        val am = ensureAudioManager() ?: return
+        refreshAudioDiagnostics(am)
+        val cb = object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>?) {
+                cachedPlaybackUsages = configs.orEmpty().map { it.audioAttributes.usage }
+            }
+        }
+        val registered = runCatching { am.registerAudioPlaybackCallback(cb, main) }
+            .onFailure { AppLog.w(TAG, "could not register audio playback callback", it) }
+            .isSuccess
+        if (registered) audioPlaybackCallback = cb
+    }
+
+    private fun unregisterAudioPlaybackCallback() {
+        val am = audioManager ?: return
+        val cb = audioPlaybackCallback ?: return
+        audioPlaybackCallback = null
+        cachedPlaybackUsages = emptyList()
+        cachedMediaRouteTypes = emptyList()
+        runCatching { am.unregisterAudioPlaybackCallback(cb) }
+            .onFailure { AppLog.w(TAG, "could not unregister audio playback callback", it) }
+    }
+
     private fun registerAudioDeviceCallback() {
         if (audioDeviceCallback != null) return
-        val am = audioManager ?: getSystemService(AudioManager::class.java)?.also { audioManager = it }
-            ?: return
+        val am = ensureAudioManager() ?: return
         knownSinkIds.clear()
         runCatching {
             am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                .filter { it.isSink }
+                .filter { it.isSink && isUserOutputDeviceType(it.type) }
                 .forEach { knownSinkIds.add(it.id) }
         }
         val cb = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-                val added = addedDevices?.filter { it.isSink && knownSinkIds.add(it.id) }.orEmpty()
+                val added = addedDevices?.filter {
+                    it.isSink && isUserOutputDeviceType(it.type) && knownSinkIds.add(it.id)
+                }.orEmpty()
                 if (added.isEmpty()) return
-                val types = added.joinToString(",") { it.type.toString() }
+                refreshAudioDiagnostics(am)
+                val types = added.joinToString(",") { audioDeviceTypeLabel(it.type) }
                 AppLog.i(TAG, "audio output device added (types=$types); scheduling input rebuild")
                 recovery.onOutputRouteChanged(SystemClock.elapsedRealtime())
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-                val removed = removedDevices?.filter { it.isSink && knownSinkIds.remove(it.id) }.orEmpty()
+                val removed = removedDevices?.filter {
+                    it.isSink && isUserOutputDeviceType(it.type) && knownSinkIds.remove(it.id)
+                }.orEmpty()
                 if (removed.isEmpty()) return
-                val types = removed.joinToString(",") { it.type.toString() }
+                refreshAudioDiagnostics(am)
+                val types = removed.joinToString(",") { audioDeviceTypeLabel(it.type) }
                 AppLog.i(TAG, "audio output device removed (types=$types); scheduling input rebuild")
                 recovery.onOutputRouteChanged(SystemClock.elapsedRealtime())
             }
@@ -643,39 +837,82 @@ class MusicService : Service() {
     }
 
     private fun postThermalStopNotification() {
+        postStatusNotification(
+            channelId = THERMAL_CHANNEL,
+            channelNameRes = R.string.music_thermal_channel,
+            notificationId = THERMAL_NOTIFICATION_ID,
+            titleRes = R.string.music_thermal_notice_title,
+            bodyRes = R.string.music_thermal_notice_body,
+            intent = Intent(this, MainActivity::class.java).setAction(MainActivity.OPEN_MUSIC_ACTION),
+            requestCode = 3,
+            onlyAlertOnce = false,
+        )
+    }
+
+    private fun postCaptureOfferNotification() {
+        postStatusNotification(
+            channelId = CAPTURE_OFFER_CHANNEL,
+            channelNameRes = R.string.music_capture_channel,
+            notificationId = CAPTURE_OFFER_NOTIFICATION_ID,
+            titleRes = R.string.music_capture_notice_title,
+            bodyRes = R.string.music_capture_notice_body,
+            intent = Intent(this, MusicLaunchActivity::class.java)
+                .putExtra(MusicLaunchActivity.EXTRA_REQUEST_PROJECTION, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            requestCode = 4,
+            onlyAlertOnce = true,
+        )
+    }
+
+    private fun cancelCaptureOfferNotification() {
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.cancel(CAPTURE_OFFER_NOTIFICATION_ID)
+        }
+    }
+
+    private fun postStatusNotification(
+        channelId: String,
+        channelNameRes: Int,
+        notificationId: Int,
+        titleRes: Int,
+        bodyRes: Int,
+        intent: Intent,
+        requestCode: Int,
+        onlyAlertOnce: Boolean,
+    ) {
         val nm = getSystemService(NotificationManager::class.java) ?: return
         runCatching {
             if (!nm.areNotificationsEnabled()) return
             nm.createNotificationChannel(
                 NotificationChannel(
-                    THERMAL_CHANNEL,
-                    getString(R.string.music_thermal_channel),
+                    channelId,
+                    getString(channelNameRes),
                     NotificationManager.IMPORTANCE_DEFAULT,
                 )
             )
-            if (nm.getNotificationChannel(THERMAL_CHANNEL)?.importance ==
+            if (nm.getNotificationChannel(channelId)?.importance ==
                 NotificationManager.IMPORTANCE_NONE
             ) return
             val open = PendingIntent.getActivity(
-                this, 3,
-                Intent(this, MainActivity::class.java).setAction(MainActivity.OPEN_MUSIC_ACTION),
+                this, requestCode, intent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            val body = getString(R.string.music_thermal_notice_body)
+            val body = getString(bodyRes)
             nm.notify(
-                THERMAL_NOTIFICATION_ID,
-                Notification.Builder(this, THERMAL_CHANNEL)
+                notificationId,
+                Notification.Builder(this, channelId)
                     .setSmallIcon(R.drawable.hilight_logo)
-                    .setContentTitle(getString(R.string.music_thermal_notice_title))
+                    .setContentTitle(getString(titleRes))
                     .setContentText(body)
                     .setStyle(Notification.BigTextStyle().bigText(body))
                     .setContentIntent(open)
                     .setAutoCancel(true)
+                    .setOnlyAlertOnce(onlyAlertOnce)
                     .setCategory(Notification.CATEGORY_STATUS)
                     .setLocalOnly(true)
                     .build(),
             )
-        }.onFailure { AppLog.w(TAG, "could not post thermal stop notification", it) }
+        }.onFailure { AppLog.w(TAG, "could not post status notification ($channelId)", it) }
     }
 
     private fun notification(): Notification {
@@ -715,13 +952,16 @@ class MusicService : Service() {
         private const val TAG = "HiLightMusic"
         private const val CHANNEL = "music"
         private const val THERMAL_CHANNEL = "music_thermal"
+        private const val CAPTURE_OFFER_CHANNEL = "music_capture"
         private const val NOTIFICATION_ID = 0x4D55
         private const val THERMAL_NOTIFICATION_ID = 0x4D56
+        private const val CAPTURE_OFFER_NOTIFICATION_ID = 0x4D57
         const val ACTION_STOP = "com.hilight.studio.music.STOP"
         const val EXTRA_RESULT_CODE = "projectionResultCode"
         const val EXTRA_RESULT_DATA = "projectionResultData"
         private const val PUBLISH_MS = 66L
         private const val LOG_MS = 5_000L
+        private const val DIAG_REFRESH_MS = 1_000L
         private const val VISUALIZER_SILENT_MS = 4_000L
         private const val PLAYBACK_BLOCKED_MS = 3_000L
         private const val MIC_ZERO_MS = 3_000L
