@@ -2,6 +2,14 @@
 
 All notable changes to HiLight Studio are documented here.
 
+## 1.0.19-dance.8 — 2026-12-13
+
+- Music Mode: ignored `TYPE_REMOTE_SUBMIX` and non-user output sinks (`TYPE_TELEPHONY`, `TYPE_BUS`, earpiece, etc.) in `AudioDeviceCallback` and capped output-route rebuilds to at least 3 s apart to eliminate rebuild storms.
+- Music Mode: replaced the `isMusicActive`-only phone silence gate with a combined `isMusicActive` + `AudioManager.getActivePlaybackConfigurations()` (`USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`) check, and ensured `analyzer.reset()` runs at most once per silence period.
+- Music Mode: added deaf-visualizer escalation when media playback is active and `Visualizer(0)` delivers ~zero/flat data for >6 s after 2 rebuilds — automatically switching to `AudioPlaybackCapture` if a `MediaProjection` is held, falling back to `MIC` if `RECORD_AUDIO` is granted and the source allows it, or posting a capture-consent notification — and returning to `Visualizer` automatically when real signal resumes. Ignored 1-LSB dither below `VISUALIZER_SILENCE_RMS` in `VisualizerCapture` signal tracking.
+- Music Mode: added `musicActive=`, `playbacks=<count>/<usages>`, `route=<device types for USAGE_MEDIA>`, and `fallback=` fields to 5 s status logs and rebuild/gate log lines (privacy-safe, no package names).
+- Updated `ROOTCAUSE.md` (`ROOTCAUSE-dance8`) and added unit tests covering remote-submix filtering, 3 s rebuild rate cap, playback-configuration silence gating, and deaf-visualizer escalation/recovery.
+
 ## 1.0.19-dance.7 — 2026-12-12
 
 - Music Mode: fixed Bluetooth / audio output route changes leaving the ring unresponsive until toggled off/on. Added an `AudioDeviceCallback` (1 s debounce) to rebuild inputs on output device changes, a projection-independent 4 s silent-media watchdog (10 s backoff), dead `PcmCapture` thread detection and automatic restart, stale-reference protection in `pickInput`, and recovery log lines in `AppLog` (Copy debug log).

@@ -1,7 +1,7 @@
 # HiLight Dance — Music Mode fork of HiLight Studio
 
 Fork of DhananjayBhosale/hilight-studio (MIT) at upstream `d9cf449` (1.0.19-rc.1).
-Branch `music-mode`. Version `1.0.19-dance.7` (versionCode 28). App label "HiLight Dance".
+Branch `music-mode`. Version `1.0.19-dance.8` (versionCode 29). App label "HiLight Dance".
 All Music Mode code is new and written for this fork; nothing was copied from the GPL-3.0
 projects (HilightLink, hilight-plus).
 
@@ -76,10 +76,11 @@ Music Mode drives the Pixel 11 Pro back ring (8 RGB LEDs) from audio:
   degrades UI to "Shizuku stopped — tap to reconnect". `MusicService` and `ForegroundWatcher` guard
   service callbacks and `onTimeout`. **Setup → Testing and diagnostics → Copy debug log** copies
   the last 300 lines of `AppLog` (music, thermal, and Shizuku events; no personal data).
-- **Audio route & silence-freeze recovery (1.0.19-dance.7, see `ROOTCAUSE.md`)**:
-  - `MusicService` registers an `AudioDeviceCallback` (with 1 s debounce) to rebuild inputs when Bluetooth/wired output devices are added or removed, plus a 4 s silent-media watchdog (10 s backoff) that recovers even without `MediaProjection`.
+- **Audio route & silence-freeze recovery (1.0.19-dance.7 / 1.0.19-dance.8, see `ROOTCAUSE.md`)**:
+  - `MusicService` registers an `AudioDeviceCallback` (filtered to real user output sinks: speaker, wired, BT A2DP/LE/SCO, USB, HDMI, dock; ignoring `TYPE_REMOTE_SUBMIX`, `TYPE_TELEPHONY`, `TYPE_BUS`) with a 1 s debounce and 3 s minimum interval between route rebuilds, plus an `AudioPlaybackCallback` + `getActivePlaybackConfigurations()` / `getAudioDevicesForAttributes(USAGE_MEDIA)` diagnostics.
   - `PcmCapture` tracks `readFailed` / `isAlive` and `lastDataMs`; dead `AudioRecord` read threads (`read < 0` / `ERROR_DEAD_OBJECT`) are restarted automatically.
-  - Stale captures (no callbacks/PCM for > 1.5 s) decay to silence via `MusicAnalyzer.pushSilence`, `MusicAnalyzer.pushVisualizerFft` excludes DC/Nyquist bins from silence RMS, and inactive phone playback (`!audio.isMusicActive` for >= 3 s) gates phone input to silence so all styles and colour sources fade to black at 5 fps idle pacing.
+  - Stale captures (no callbacks/PCM for > 1.5 s) decay to silence via `MusicAnalyzer.pushSilence`; `VisualizerCapture` ignores 1-LSB noise below `VISUALIZER_SILENCE_RMS`; phone audio is gated to silence only when both `isMusicActive` and active `USAGE_MEDIA`/`GAME`/`UNKNOWN` playback configurations are inactive for >= 3 s (calling `analyzer.reset()` at most once per silence period).
+  - Deaf-visualizer escalation: if media playback is active and `Visualizer(0)` stays ~zero/flat for > 6 s after 2 rebuilds, `MusicService` escalates to `AudioPlaybackCapture` (if `MediaProjection` is held), automatic `MIC` fallback (if `RECORD_AUDIO` is granted and source allows), or a capture-consent notification (`music_capture`), returning to `Visualizer` once real signal resumes. All thermal, 0.4 brightness cap, privacy, and Shizuku guards remain active.
 - **Privacy rule gate**: every state document carries `selfPackage`; the renderer drops this
   app's own mic/camera app-op activity before privacy rules see it, so Music Mode never trips
   a "microphone in use" rule.
@@ -123,11 +124,11 @@ App:
 - `app/build.gradle.kts` — version bump
 
 Tests (new): `EngineMusicTest` (13), `MusicAnalyzerTest` (14), `MusicStylesTest` (7),
-`MusicFrameServerTest` (5), `MusicSettingsTest` (17), `MusicRecoveryTest` (9), and for dance.2
+`MusicFrameServerTest` (5), `MusicSettingsTest` (17), `MusicRecoveryTest` (13), and for dance.2
 `AlbumPaletteTest` (7), `MusicShuffleTest` (7), `MusicStylesPaletteTest` (7), `MusicTrackStateTest` (8).
-Verification (`1.0.19-dance.7`): `./gradlew :app:testDebugUnitTest :app:build :app:lint` →
-`BUILD SUCCESSFUL`, 55 test suites / 523 tests passed (0 failures, 0 errors, 0 skipped),
-0 lint errors, 0 lint warnings.
+Verification (`1.0.19-dance.8`): `./gradlew :app:testDebugUnitTest :app:build :app:lint` →
+`BUILD SUCCESSFUL`, 55 test suites / 527 tests passed (0 failures, 0 errors, 0 skipped),
+0 lint errors (72 pre-existing warnings, 0 in new/modified code).
 Settings: `rainbow` boolean replaced by `colorSource` (old prefs migrate: rainbow=false →
 Single colour); new `shuffle`, `shuffleStyles`, `shuffleDwellSec`. Strings in `strings_music.xml`.
 
