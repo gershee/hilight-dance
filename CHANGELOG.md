@@ -2,6 +2,12 @@
 
 All notable changes to HiLight Studio are documented here.
 
+## 1.0.19-dance.7 — 2026-12-12
+
+- Music Mode: fixed Bluetooth / audio output route changes leaving the ring unresponsive until toggled off/on. Added an `AudioDeviceCallback` (1 s debounce) to rebuild inputs on output device changes, a projection-independent 4 s silent-media watchdog (10 s backoff), dead `PcmCapture` thread detection and automatic restart, stale-reference protection in `pickInput`, and recovery log lines in `AppLog` (Copy debug log).
+- Music Mode: fixed the ring staying lit static rainbow during extended silence. Added 1.5 s stale-analyzer decay (`MusicAnalyzer.pushSilence`) when audio callbacks or PCM reads stop, excluded DC/Nyquist bins from `Visualizer` RMS so idle-mix offsets are gated as silence, and added a 3 s `!isMusicActive` silence gate for phone audio so every style and colour source fades to black and drops to 5 fps idle pacing.
+- Added `ROOTCAUSE.md` documenting both field investigations and unit tests reproducing and verifying each fix.
+
 ## 1.0.19-dance.6 — 2026-12-12
 
 - Music Mode: added a **Stop after silence** toggle (default on; existing preferences without the key keep it on). Turning it off hides the silence timeout slider and keeps Music Mode running through quiet songs and pauses while the ring settles to black.
