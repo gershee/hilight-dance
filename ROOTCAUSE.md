@@ -2,7 +2,7 @@
 
 **Target:** `com.hilight.studio` on Pixel 11 Pro (Android 17), branch `music-mode` (`50c84e3`, `1.0.19-dance.6`), Music Mode with **Always on (no time limit)** ON and **Stop after silence** OFF.
 
-> **Honesty / Evidence Scope:** No device logcat or in-app *Copy debug log* output from Gersh's Pixel 11 Pro was available for this investigation. Accordingly, code-level defects and missing recovery paths are **CONFIRMED** from source inspection and JVM reproduction tests, while the exact Android 17 / Pixel 11 Pro HAL trigger that occurred on the phone during the car ride and 3-hour idle window remains **UNPROVEN-on-device**.
+> **Honesty / Evidence Scope:** No device logcat or in-app *Copy debug log* output from the reporter's Pixel 11 Pro was available for this investigation. Accordingly, code-level defects and missing recovery paths are **CONFIRMED** from source inspection and JVM reproduction tests, while the exact Android 17 / Pixel 11 Pro HAL trigger that occurred on the phone during the car ride and 3-hour idle window remains **UNPROVEN-on-device**.
 
 ---
 
@@ -62,7 +62,7 @@
 
 **Scenario:** ~3 hours after playback stopped, nothing was playing, yet the ring was lit **rainbow, frozen/static**. Toggling Music Mode off/on turned it off. Expected: dark when silent (at 5 fps idle pacing).
 
-**Overall Verdict:** **CONFIRMED** (two distinct code paths produce a non-black static rainbow frame indefinitely during silence; reproduced in JVM tests); which specific trigger occurred on Gersh's phone is **LIKELY / UNPROVEN-on-device**.
+**Overall Verdict:** **CONFIRMED** (two distinct code paths produce a non-black static rainbow frame indefinitely during silence; reproduced in JVM tests); which specific trigger occurred on the reporter's phone is **LIKELY / UNPROVEN-on-device**.
 
 ### Ranked Causes
 
@@ -86,7 +86,7 @@
 - `MusicMedia.kt:46, 55`, `AlbumPalette.java:200-202`: When playback pauses or ends, `MusicTrackState` sets `palette = null`, so `COLOR_PALETTE` (Album Art mode) falls back to rainbow. This explains why the stuck light is **rainbow** even if the user selected Album Art colours, though it requires Rank 1 or Rank 2 to stay lit instead of fading to black.
 
 #### Rank 4 (UNPROVEN-on-device): Pixel 11 Pro hardware latch across `transientDarkAndRelease`
-- `Engine.java:574-589`, `LightsBackend.java:392-407`: While `MusicService` keeps sending all-black frames at 5 fps (`Music.kt:374-378`), `isMusicStreamFresh` stays `true`, so `Engine` uses single-pass `transientDarkAndRelease` (`closeTransientDarkSession`) rather than the three-pass `blankAndRelease` cycle. If the ring had already faded to black and then latched on a hardware transition, that would be a separate hardware issue (`UNPROVEN-on-device`), but Gersh's observation of a **rainbow** ring (not a leftover single beat/dim colour) matches Ranks 1–3 directly.
+- `Engine.java:574-589`, `LightsBackend.java:392-407`: While `MusicService` keeps sending all-black frames at 5 fps (`Music.kt:374-378`), `isMusicStreamFresh` stays `true`, so `Engine` uses single-pass `transientDarkAndRelease` (`closeTransientDarkSession`) rather than the three-pass `blankAndRelease` cycle. If the ring had already faded to black and then latched on a hardware transition, that would be a separate hardware issue (`UNPROVEN-on-device`), but the reporter's observation of a **rainbow** ring (not a leftover single beat/dim colour) matches Ranks 1–3 directly.
 
 #### Rejected lead: Style floor brightness during silence
 - **REJECTED** (`MusicStyles.java:257-265, 357-447`):
