@@ -1,5 +1,6 @@
 package com.hilight.studio
 
+import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import com.hilight.core.MusicAnalyzer
@@ -641,7 +642,7 @@ class MusicRecoveryTest {
     }
 
     @Test
-    fun deafVisualizerEscalatesAfterTwoRebuildsAndSixSecondsAndRecoversOnSignal() {
+    fun deafVisualizerEscalatesAfterTwoRebuildsAndEightSecondsAndRecoversOnSignal() {
         // 0 or 1 rebuild never escalates even after 20 s.
         val tracker = DeafVisualizerTracker()
         tracker.onVisualizerRebuilt(4_000L)
@@ -670,7 +671,7 @@ class MusicRecoveryTest {
             ),
         )
 
-        // After 2nd rebuild, requires >6 s while mediaPlaybackActive == true.
+        // After 2nd rebuild, requires >8 s while mediaPlaybackActive == true.
         tracker.onVisualizerRebuilt(26_000L)
         assertEquals(
             DeafVisualizerTransition.NONE,
@@ -684,7 +685,7 @@ class MusicRecoveryTest {
                 sourceAllowsMicFallback = true,
             ),
         )
-        // Media active starts silence window at t=30000; still NONE at t=36000 (6000 ms).
+        // Media active starts silence window at t=30000; still NONE at t=38000 (8000 ms).
         assertEquals(
             DeafVisualizerTransition.NONE,
             tracker.update(
@@ -700,7 +701,7 @@ class MusicRecoveryTest {
         assertEquals(
             DeafVisualizerTransition.NONE,
             tracker.update(
-                nowMs = 36_000L,
+                nowMs = 38_000L,
                 visualizerPresent = true,
                 mediaPlaybackActive = true,
                 visualizerLastSignalMs = 0L,
@@ -709,11 +710,11 @@ class MusicRecoveryTest {
                 sourceAllowsMicFallback = true,
             ),
         )
-        // Path (ii): >6 s -> automatic mic fallback when RECORD_AUDIO is granted and source allows.
+        // Path (ii): >8 s -> automatic mic fallback only when RECORD_AUDIO is granted and source == BOTH.
         assertEquals(
             DeafVisualizerTransition.ESCALATE_MIC_FALLBACK,
             tracker.update(
-                nowMs = 36_001L,
+                nowMs = 38_001L,
                 visualizerPresent = true,
                 mediaPlaybackActive = true,
                 visualizerLastSignalMs = 0L,
@@ -759,7 +760,7 @@ class MusicRecoveryTest {
         assertEquals(
             DeafVisualizerTransition.ESCALATE_PLAYBACK_CAPTURE,
             projTracker.update(
-                nowMs = 9_001L,
+                nowMs = 11_001L,
                 visualizerPresent = true,
                 mediaPlaybackActive = true,
                 visualizerLastSignalMs = 0L,
@@ -773,7 +774,7 @@ class MusicRecoveryTest {
         assertEquals(
             DeafVisualizerTransition.RECOVER_TO_VISUALIZER,
             projTracker.update(
-                nowMs = 10_000L,
+                nowMs = 12_000L,
                 visualizerPresent = false,
                 mediaPlaybackActive = true,
                 visualizerLastSignalMs = 0L,
@@ -803,7 +804,7 @@ class MusicRecoveryTest {
         assertEquals(
             DeafVisualizerTransition.ESCALATE_NOTIFY_CAPTURE,
             notifyTracker.update(
-                nowMs = 9_001L,
+                nowMs = 11_001L,
                 visualizerPresent = true,
                 mediaPlaybackActive = true,
                 visualizerLastSignalMs = 0L,
@@ -817,7 +818,7 @@ class MusicRecoveryTest {
         assertEquals(
             DeafVisualizerTransition.NONE,
             notifyTracker.update(
-                nowMs = 12_000L,
+                nowMs = 14_000L,
                 visualizerPresent = true,
                 mediaPlaybackActive = true,
                 visualizerLastSignalMs = 0L,
@@ -846,10 +847,454 @@ class MusicRecoveryTest {
         assertEquals(DeafVisualizerMode.NORMAL, notifyTracker.mode)
         assertEquals(0, notifyTracker.rebuildsWithoutSignal)
 
-        // Source policy check for mic fallback.
-        assertTrue(allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.PHONE, preferPlaybackCapture = false)))
+        // Source policy check for mic fallback: ONLY BOTH allows mic fallback.
+        assertFalse(allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.PHONE, preferPlaybackCapture = false)))
         assertFalse(allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.PHONE, preferPlaybackCapture = true)))
         assertTrue(allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.BOTH, preferPlaybackCapture = true)))
+        assertTrue(allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.BOTH, preferPlaybackCapture = false)))
         assertFalse(allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.MIC)))
+    }
+
+    @Test
+    fun mediaStopsWhileInMicFallbackClosesMicWithinThreeSeconds() {
+        val tracker = DeafVisualizerTracker()
+        tracker.onVisualizerRebuilt(1_000L)
+        tracker.onVisualizerRebuilt(2_000L)
+        assertEquals(
+            DeafVisualizerTransition.NONE,
+            tracker.update(
+                nowMs = 3_000L,
+                visualizerPresent = true,
+                mediaPlaybackActive = true,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+                visualizerRms = 0.0,
+            ),
+        )
+        assertEquals(
+            DeafVisualizerTransition.ESCALATE_MIC_FALLBACK,
+            tracker.update(
+                nowMs = 11_001L,
+                visualizerPresent = true,
+                mediaPlaybackActive = true,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+                visualizerRms = 0.0,
+            ),
+        )
+        assertEquals(DeafVisualizerMode.MIC_FALLBACK, tracker.mode)
+
+        // Brief pause (< 3 s) keeps fallback active.
+        assertEquals(
+            DeafVisualizerTransition.NONE,
+            tracker.update(
+                nowMs = 12_000L,
+                visualizerPresent = true,
+                mediaPlaybackActive = false,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+            ),
+        )
+        assertEquals(
+            DeafVisualizerTransition.NONE,
+            tracker.update(
+                nowMs = 14_999L,
+                visualizerPresent = true,
+                mediaPlaybackActive = false,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+            ),
+        )
+        assertEquals(DeafVisualizerMode.MIC_FALLBACK, tracker.mode)
+
+        // At 3 s after media stops, exits MIC_FALLBACK -> mic closed & FGS drops microphone type.
+        assertEquals(
+            DeafVisualizerTransition.EXIT_MIC_FALLBACK_MEDIA_STOPPED,
+            tracker.update(
+                nowMs = 15_000L,
+                visualizerPresent = true,
+                mediaPlaybackActive = false,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+            ),
+        )
+        assertEquals(DeafVisualizerMode.NORMAL, tracker.mode)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            musicForegroundServiceType(MusicSource.BOTH, micActive = false, hasProjection = false),
+        )
+        assertEquals("closed(media_stopped)", formatMicStatus(micOpen = false, closedReason = "media_stopped"))
+    }
+
+    @Test
+    fun visualizerSignalReturningWhileInMicFallbackReturnsToNormalAndClosesMic() {
+        val tracker = DeafVisualizerTracker()
+        tracker.onVisualizerRebuilt(1_000L)
+        tracker.onVisualizerRebuilt(2_000L)
+        tracker.update(
+            nowMs = 3_000L,
+            visualizerPresent = true,
+            mediaPlaybackActive = true,
+            visualizerLastSignalMs = 0L,
+            hasProjection = false,
+            hasRecordAudio = true,
+            sourceAllowsMicFallback = true,
+            visualizerRms = 0.0,
+        )
+        assertEquals(
+            DeafVisualizerTransition.ESCALATE_MIC_FALLBACK,
+            tracker.update(
+                nowMs = 11_001L,
+                visualizerPresent = true,
+                mediaPlaybackActive = true,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+                visualizerRms = 0.0,
+            ),
+        )
+        assertEquals(DeafVisualizerMode.MIC_FALLBACK, tracker.mode)
+
+        // Visualizer kept running alongside produces signal after escalation -> returns to NORMAL.
+        assertEquals(
+            DeafVisualizerTransition.RECOVER_TO_VISUALIZER,
+            tracker.update(
+                nowMs = 15_000L,
+                visualizerPresent = true,
+                mediaPlaybackActive = true,
+                visualizerLastSignalMs = 14_950L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+                visualizerRms = 0.01,
+            ),
+        )
+        assertEquals(DeafVisualizerMode.NORMAL, tracker.mode)
+        assertEquals(0, tracker.rebuildsWithoutSignal)
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            musicForegroundServiceType(MusicSource.BOTH, micActive = false, hasProjection = false),
+        )
+        assertEquals(
+            "closed(visualizer_recovered)",
+            formatMicStatus(micOpen = false, closedReason = "visualizer_recovered"),
+        )
+    }
+
+    @Test
+    fun sourcePhoneNeverTransitionsToMicFallbackAndRefusesMicAudioRecord() {
+        assertFalse(allowsMicrophoneCapture(MusicSource.PHONE))
+        assertTrue(allowsMicrophoneCapture(MusicSource.MIC))
+        assertTrue(allowsMicrophoneCapture(MusicSource.BOTH))
+
+        assertFalse(allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.PHONE, preferPlaybackCapture = false)))
+        assertFalse(allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.PHONE, preferPlaybackCapture = true)))
+
+        // With source=PHONE, deaf visualizer without projection goes straight to NOTIFY_CAPTURE.
+        val tracker = DeafVisualizerTracker()
+        tracker.onVisualizerRebuilt(1_000L)
+        tracker.onVisualizerRebuilt(2_000L)
+        tracker.update(
+            nowMs = 3_000L,
+            visualizerPresent = true,
+            mediaPlaybackActive = true,
+            visualizerLastSignalMs = 0L,
+            hasProjection = false,
+            hasRecordAudio = true,
+            sourceAllowsMicFallback = allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.PHONE)),
+        )
+        assertEquals(
+            DeafVisualizerTransition.ESCALATE_NOTIFY_CAPTURE,
+            tracker.update(
+                nowMs = 11_001L,
+                visualizerPresent = true,
+                mediaPlaybackActive = true,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.PHONE)),
+            ),
+        )
+        assertEquals(DeafVisualizerMode.NOTIFY_CAPTURE, tracker.mode)
+
+        // With projection held, source=PHONE escalates to PLAYBACK_CAPTURE.
+        val projTracker = DeafVisualizerTracker()
+        projTracker.onVisualizerRebuilt(1_000L)
+        projTracker.onVisualizerRebuilt(2_000L)
+        projTracker.update(
+            nowMs = 3_000L,
+            visualizerPresent = true,
+            mediaPlaybackActive = true,
+            visualizerLastSignalMs = 0L,
+            hasProjection = true,
+            hasRecordAudio = true,
+            sourceAllowsMicFallback = allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.PHONE)),
+        )
+        assertEquals(
+            DeafVisualizerTransition.ESCALATE_PLAYBACK_CAPTURE,
+            projTracker.update(
+                nowMs = 11_001L,
+                visualizerPresent = true,
+                mediaPlaybackActive = true,
+                visualizerLastSignalMs = 0L,
+                hasProjection = true,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = allowsDeafVisualizerMicFallback(MusicSettings(source = MusicSource.PHONE)),
+            ),
+        )
+        assertEquals(DeafVisualizerMode.PLAYBACK_CAPTURE, projTracker.mode)
+
+        // Single chokepoint AudioRecord(MIC) guard refuses and logs when source == PHONE.
+        val warnings = mutableListOf<String>()
+        var phoneFactoryCalled = false
+        val phoneRecord = PcmCapture.createMicAudioRecord(
+            source = MusicSource.PHONE,
+            logWarning = { warnings.add(it) },
+            factory = {
+                phoneFactoryCalled = true
+                null
+            },
+        )
+        assertNull(phoneRecord)
+        assertFalse("factory must not be invoked when source == PHONE", phoneFactoryCalled)
+        assertEquals(1, warnings.size)
+        assertTrue(warnings[0].contains("source=phone"))
+
+        // Guard permits factory invocation for MIC and BOTH.
+        var micFactoryCalled = false
+        PcmCapture.createMicAudioRecord(
+            source = MusicSource.MIC,
+            logWarning = { warnings.add(it) },
+            factory = {
+                micFactoryCalled = true
+                null
+            },
+        )
+        assertTrue(micFactoryCalled)
+        var bothFactoryCalled = false
+        PcmCapture.createMicAudioRecord(
+            source = MusicSource.BOTH,
+            logWarning = { warnings.add(it) },
+            factory = {
+                bothFactoryCalled = true
+                null
+            },
+        )
+        assertTrue(bothFactoryCalled)
+        assertEquals(1, warnings.size)
+
+        // FGS type never includes MICROPHONE for source=PHONE.
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            musicForegroundServiceType(MusicSource.PHONE, micActive = true, hasProjection = false),
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+            musicForegroundServiceType(MusicSource.PHONE, micActive = true, hasProjection = true),
+        )
+    }
+
+    @Test
+    fun usageGameOrUnknownOnlyPlaybackNeverTriggersDeafEscalation() {
+        val gameOnly = AudioPlaybackSnapshot(
+            isMusicActive = true,
+            activePlaybackUsages = listOf(AudioAttributes.USAGE_GAME),
+        )
+        val unknownOnly = AudioPlaybackSnapshot(
+            isMusicActive = true,
+            activePlaybackUsages = listOf(AudioAttributes.USAGE_UNKNOWN),
+        )
+        val mediaInactiveMusicFlag = AudioPlaybackSnapshot(
+            isMusicActive = false,
+            activePlaybackUsages = listOf(AudioAttributes.USAGE_MEDIA),
+        )
+        val validMedia = AudioPlaybackSnapshot(
+            isMusicActive = true,
+            activePlaybackUsages = listOf(AudioAttributes.USAGE_MEDIA),
+        )
+
+        assertFalse(gameOnly.hasUsageMediaConfig)
+        assertFalse(gameOnly.isStrictMediaActive)
+        assertFalse(unknownOnly.hasUsageMediaConfig)
+        assertFalse(unknownOnly.isStrictMediaActive)
+        assertTrue(mediaInactiveMusicFlag.hasUsageMediaConfig)
+        assertFalse(mediaInactiveMusicFlag.isStrictMediaActive)
+        assertTrue(validMedia.hasUsageMediaConfig)
+        assertTrue(validMedia.isStrictMediaActive)
+
+        val tracker = DeafVisualizerTracker()
+        tracker.onVisualizerRebuilt(1_000L)
+        tracker.onVisualizerRebuilt(2_000L)
+        // Even after 20 s of USAGE_GAME / USAGE_UNKNOWN or isMusicActive=false, never escalates.
+        for (snap in listOf(gameOnly, unknownOnly, mediaInactiveMusicFlag)) {
+            assertEquals(
+                DeafVisualizerTransition.NONE,
+                tracker.update(
+                    nowMs = 3_000L,
+                    visualizerPresent = true,
+                    mediaPlaybackActive = snap.isStrictMediaActive,
+                    visualizerLastSignalMs = 0L,
+                    hasProjection = false,
+                    hasRecordAudio = true,
+                    sourceAllowsMicFallback = true,
+                    visualizerRms = 0.0,
+                ),
+            )
+            assertEquals(
+                DeafVisualizerTransition.NONE,
+                tracker.update(
+                    nowMs = 23_000L,
+                    visualizerPresent = true,
+                    mediaPlaybackActive = snap.isStrictMediaActive,
+                    visualizerLastSignalMs = 0L,
+                    hasProjection = false,
+                    hasRecordAudio = true,
+                    sourceAllowsMicFallback = true,
+                    visualizerRms = 0.0,
+                ),
+            )
+            assertEquals(DeafVisualizerMode.NORMAL, tracker.mode)
+        }
+
+        // Quiet passage (RMS = 0.0002: below VISUALIZER_SILENCE_RMS 0.0006, above DEAF_RMS_THRESHOLD 0.00005)
+        // with strict USAGE_MEDIA + isMusicActive=true also never triggers deaf escalation.
+        assertEquals(
+            DeafVisualizerTransition.NONE,
+            tracker.update(
+                nowMs = 24_000L,
+                visualizerPresent = true,
+                mediaPlaybackActive = validMedia.isStrictMediaActive,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+                visualizerRms = 0.0002,
+            ),
+        )
+        assertEquals(
+            DeafVisualizerTransition.NONE,
+            tracker.update(
+                nowMs = 40_000L,
+                visualizerPresent = true,
+                mediaPlaybackActive = validMedia.isStrictMediaActive,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+                visualizerRms = 0.0002,
+            ),
+        )
+        assertEquals(DeafVisualizerMode.NORMAL, tracker.mode)
+    }
+
+    @Test
+    fun thirtyMinuteHardCapClosesMicAndPreventsImmediateReentry() {
+        val tracker = DeafVisualizerTracker()
+        tracker.onVisualizerRebuilt(1_000L)
+        tracker.onVisualizerRebuilt(2_000L)
+        tracker.update(
+            nowMs = 3_000L,
+            visualizerPresent = true,
+            mediaPlaybackActive = true,
+            visualizerLastSignalMs = 0L,
+            hasProjection = false,
+            hasRecordAudio = true,
+            sourceAllowsMicFallback = true,
+        )
+        val escalatedAt = 11_001L
+        assertEquals(
+            DeafVisualizerTransition.ESCALATE_MIC_FALLBACK,
+            tracker.update(
+                nowMs = escalatedAt,
+                visualizerPresent = true,
+                mediaPlaybackActive = true,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+            ),
+        )
+        assertEquals(DeafVisualizerMode.MIC_FALLBACK, tracker.mode)
+
+        // Just before 30 minutes -> still active.
+        assertEquals(
+            DeafVisualizerTransition.NONE,
+            tracker.update(
+                nowMs = escalatedAt + DeafVisualizerTracker.MAX_MIC_FALLBACK_MS - 1L,
+                visualizerPresent = true,
+                mediaPlaybackActive = true,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+            ),
+        )
+        assertEquals(DeafVisualizerMode.MIC_FALLBACK, tracker.mode)
+
+        // At 30 minutes -> exits MIC_FALLBACK with timeout.
+        assertEquals(
+            DeafVisualizerTransition.EXIT_MIC_FALLBACK_TIMEOUT,
+            tracker.update(
+                nowMs = escalatedAt + DeafVisualizerTracker.MAX_MIC_FALLBACK_MS,
+                visualizerPresent = true,
+                mediaPlaybackActive = true,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+            ),
+        )
+        assertEquals(DeafVisualizerMode.NORMAL, tracker.mode)
+        assertEquals("closed(fallback_30m_cap)", formatMicStatus(micOpen = false, closedReason = "fallback_30m_cap"))
+
+        // Re-escalating without route change or visualizer signal offers capture notification instead of looping mic.
+        val tBase = escalatedAt + DeafVisualizerTracker.MAX_MIC_FALLBACK_MS
+        tracker.onVisualizerRebuilt(tBase + 1_000L)
+        tracker.onVisualizerRebuilt(tBase + 2_000L)
+        tracker.update(
+            nowMs = tBase + 3_000L,
+            visualizerPresent = true,
+            mediaPlaybackActive = true,
+            visualizerLastSignalMs = 0L,
+            hasProjection = false,
+            hasRecordAudio = true,
+            sourceAllowsMicFallback = true,
+        )
+        assertEquals(
+            DeafVisualizerTransition.ESCALATE_NOTIFY_CAPTURE,
+            tracker.update(
+                nowMs = tBase + 11_001L,
+                visualizerPresent = true,
+                mediaPlaybackActive = true,
+                visualizerLastSignalMs = 0L,
+                hasProjection = false,
+                hasRecordAudio = true,
+                sourceAllowsMicFallback = true,
+            ),
+        )
+        assertEquals(DeafVisualizerMode.NOTIFY_CAPTURE, tracker.mode)
+
+        // A user route change clears the 30-min cap.
+        tracker.onUserRouteChanged()
+        assertEquals(DeafVisualizerMode.NORMAL, tracker.mode)
+    }
+
+    @Test
+    fun micStatusFormattingCoversOpenAndClosedReasons() {
+        assertEquals("open", formatMicStatus(micOpen = true, closedReason = "init"))
+        assertEquals("closed(source_phone)", formatMicStatus(micOpen = false, closedReason = "source_phone"))
+        assertEquals("closed(route_change)", formatMicStatus(micOpen = false, closedReason = "route_change"))
+        assertEquals("closed(session_stop)", formatMicStatus(micOpen = false, closedReason = "session_stop"))
     }
 }
