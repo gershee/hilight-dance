@@ -96,3 +96,42 @@
   - `renderChase` (lines 257-262, 399-411): `activeEnv` decays with `TAU = 180 ms` to `0.0` below `ENV_FLOOR = 1e-4` when `snap.silent == true`.
   - `renderRipple` (lines 413-446): `baseBright = snap.silent ? 0.0 : ...`; waves expire after `RIPPLE_EXPIRE_MS = 1400 ms`.
   - Verified by `MusicStylesTest.allStylesDecayToBlackAfterTwoSecondsOfSilence` (for `COLOR_RAINBOW`) and extended in `dance.7` across all styles × all color modes.
+
+---
+
+## ROOTCAUSE-dance8 — Visualizer goes deaf on phone speaker after Bluetooth disconnect
+
+**Target:** `com.hilight.studio` (`1.0.19-dance.7`, HEAD `b2c925b`) on Pixel 11 Pro (Android 17, SDK 37), Music Mode Always-on, `feed=VISUALIZER`, `link=shizuku`, Spotify.
+
+**Scenario:** Audio worked over car Bluetooth (`TYPE_BLUETOOTH_A2DP = 8`, `rms 0.001–0.003`). After BT disconnected and music paused, playback resumed ~20 min later on the phone speaker (`TYPE_BUILTIN_SPEAKER = 2`) with audible music, yet the LED ring stayed dark (`rms=0.0000–0.0005`, `levels=0.00 x8`). Toggling Music Mode off/on (`USER` stop + fresh start) did not restore Visualizer signal. Earlier in the car, `TYPE_REMOTE_SUBMIX (25)` flapped added/removed every ~0.5 s and triggered 4× input rebuilds in 15 s.
+
+### (a) Why `Visualizer(0)` yields ~zero data on speaker after BT→speaker even across a fresh session
+
+1. **Offloaded / deep-buffer / MMAP playback path bypassed by session-0 `Visualizer(0)` — LIKELY / UNPROVEN-on-device**
+   - `MusicCapture.kt:228` attaches `Visualizer(0)` to the legacy global output mix (audio session 0).
+   - On Pixel 11 Pro / Android 17, when Spotify moves from Bluetooth A2DP to `TYPE_BUILTIN_SPEAKER (2)` (or resumes after a ~20 min idle window), the AudioTrack/HAL may select compressed hardware offload (`AudioManager.getPlaybackOffloadSupport` / `getDirectPlaybackSupport`), deep-buffer, or MMAP/direct output paths whose PCM stream is not routed through the software mixer tapped by session-0 `Visualizer(0)`. Because the playback session itself remains on that speaker path, even destroying and recreating `Visualizer(0)` across a fresh `MusicService` session (`USER` stop + start) continues to see near-zero mixer output (`rms 0.0000–0.0005`). Cannot be proved without device HAL dumps (`UNPROVEN-on-device`).
+
+2. **`TYPE_REMOTE_SUBMIX (25)` appearing whenever playback starts — CONFIRMED in field log; owner UNPROVEN-on-device**
+   - Field log lines show `audio output device added (types=25)` immediately when Spotify resumes (`00:52:18.837`, `00:54:53.380`) and `audio output device removed (types=25)` when playback stops (`00:53:18.757`).
+   - `AudioDeviceInfo.TYPE_REMOTE_SUBMIX (25)` represents a virtual submix sink attached by a system or privileged audio-routing/capture feature (e.g., Live Caption / system audio routing / casting). Whether that virtual submix sink alters HAL mix routing away from session 0 is `UNPROVEN-on-device`, but its presence alongside speaker playback is `CONFIRMED` in the log.
+
+3. **`AudioManager.isMusicActive` flapping `false` while audio is audibly playing — CONFIRMED in field log & code; HAL cause LIKELY / UNPROVEN-on-device**
+   - `MusicService.kt:251, 323` relies solely on `audio?.isMusicActive == true` to decide whether phone media is playing.
+   - In the field log, `isMusicActive` flapped `false` (`00:52:25`, `00:52:45`, `00:52:55`, `00:55:15`) and `true` (`00:52:35`, `00:52:51`, `00:54:53`) while music was audibly playing on the speaker. Legacy `isMusicActive()` inspects `STREAM_MUSIC` mixer activity and is unreliable for offloaded/deep-buffer/non-mixer tracks, whereas SDK 37 public `AudioManager.getActivePlaybackConfigurations()` / `AudioPlaybackCallback` exposes active `AudioPlaybackConfiguration` entries by `AudioAttributes.getUsage()` (`USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`), and `AudioManager.getAudioDevicesForAttributes(AudioAttributes)` reports the active route device types for `USAGE_MEDIA`.
+
+4. **1-LSB `Visualizer` noise masks deaf `Visualizer` from the watchdog — CONFIRMED in code**
+   - `MusicAnalyzer.java:34, 340-358`: `Visualizer` FFT bytes are scaled by `128.0 * 16.0` (`2048.0`), so a single 1-LSB dither/noise bin yields `mag ~ 0.000488` (`rms=0.0005`), which is below `VISUALIZER_SILENCE_RMS = 0.0006` and produces `silent=true`, `levels=0.00 x8` (seen at `00:52:20.260`).
+   - However, `MusicCapture.kt:258-263` sets `lastSignalMs = now` whenever `maxAbs >= 1`. That 1-LSB dither keeps `visSilent=false` and continuously resets the 4 s `SILENT_WATCHDOG` timer (`MusicService.kt:259, 290-292`), preventing timely detection of a deaf `Visualizer`.
+
+5. **No escalation path beyond rebuilding `Visualizer(0)` without `MediaProjection` — CONFIRMED in code**
+   - `MusicService.kt:264-284`: When `projection == null`, `SILENT_WATCHDOG` only increments `visualizerWatchdogTrips` and rebuilds `Visualizer(0)` repeatedly (and `ROUTE_CHANGE` resets `visualizerWatchdogTrips = 0` at `MusicService.kt:273`). There is no automatic escalation to `MIC` fallback (when `RECORD_AUDIO` is granted and the user's source allows it) or notification offering `AudioPlaybackCapture` consent.
+
+### (b) Why the phone-inactive gate fires during audible playback and calls `analyzer.reset()` repeatedly
+
+- `MusicService.kt:322-336` and `Music.kt:424-433`: `MusicInputRecovery.isPhoneInactiveSilent` checks only `audio?.isMusicActive` and ignores `AudioManager.getActivePlaybackConfigurations()`. Because `isMusicActive` flaps `false` for >= 3 s during audible speaker playback, `phoneInactiveSilent` triggers repeatedly (`00:52:25`, `00:52:45`, `00:52:55`, `00:55:15`), gating `snap` to `MusicAnalyzer.Snapshot.silence()` (`MusicService.kt:339-340`).
+- `MusicService.kt:325-336`: `phoneGatedLogged` resets to `false` as soon as `isMusicActive` briefly flips back to `true` (even though no real audio ever resumed). On the next `false` window 3 s later, `if (!phoneGatedLogged)` fires again and calls `phone?.analyzer?.reset()` (`MusicService.kt:327`) repeatedly inside the same silent/deaf period.
+
+### (c) Why `TYPE_REMOTE_SUBMIX` (`types=25`) churn triggers rebuild storms
+
+- `MusicService.kt:556-575`: `registerAudioDeviceCallback()` filters added/removed devices only by `it.isSink` with no device-type allowlist. Every `TYPE_REMOTE_SUBMIX (25)` add/remove (and any non-user sink such as `TYPE_TELEPHONY (18)` or `TYPE_BUS (21)`) calls `recovery.onOutputRouteChanged(now)`.
+- `Music.kt:407-411, 448-456`: `MusicInputRecovery.pollRebuild()` only enforces a 1 s debounce (`ROUTE_DEBOUNCE_MS`) and explicitly allows route changes to bypass backoff ("Route changes bypass watchdog backoff") with no minimum interval between route rebuilds. When `types=25` flaps every ~0.5 s–3 s, debounces reset and rebuilds fire repeatedly (4× in 15 s in the car field report).
