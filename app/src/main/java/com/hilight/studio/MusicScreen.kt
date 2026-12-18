@@ -59,6 +59,7 @@ fun MusicScreen(store: Store, onOpenSetup: () -> Unit = {}) {
         PixelToggleRow(
             title = stringResource(R.string.music_title),
             subtitle = when {
+                active && settings.alwaysOn && live.idle -> stringResource(R.string.music_status_idle)
                 active && settings.alwaysOn -> stringResource(
                     R.string.music_status_live_always_on,
                     stringResource(live.feed.labelRes),

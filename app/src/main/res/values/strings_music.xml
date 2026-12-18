@@ -112,6 +112,8 @@
     <string name="music_channel_name">Music Mode</string>
     <string name="music_notification_title">Music Mode is on</string>
     <string name="music_notification_text">HiLight is following the audio. Nothing is recorded.</string>
+    <string name="music_notification_text_idle">Waiting for music. Nothing is recorded.</string>
+    <string name="music_status_idle">Waiting for music · always on</string>
     <string name="music_notification_stop">Stop</string>
     <string name="music_thermal_channel">Thermal protection</string>
     <string name="music_thermal_notice_title">Music Mode stopped (phone warm)</string>

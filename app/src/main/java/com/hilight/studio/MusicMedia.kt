@@ -94,7 +94,12 @@ object MusicTrackKey {
  * Nothing here records audio or content; only the track's title/artist (for identity) and a
  * 48x48 reduction of its cover are looked at, and none of it is stored or sent anywhere.
  */
-class MusicMedia(private val ctx: Context, private val state: MusicTrackState) {
+class MusicMedia(
+    private val ctx: Context,
+    private val state: MusicTrackState,
+    /** Called with true when a session is playing, false otherwise (Always-on deep idle wake). */
+    private val onPlaying: ((Boolean) -> Unit)? = null,
+) {
 
     private val thread = HandlerThread("hilight-music-media").apply { start() }
     private val handler = Handler(thread.looper)
@@ -170,6 +175,7 @@ class MusicMedia(private val ctx: Context, private val state: MusicTrackState) {
         val playing = controllers.firstOrNull { c ->
             MusicTrackKey.isPlaying(runCatching { c.playbackState?.state }.getOrNull() ?: PlaybackState.STATE_NONE)
         }
+        runCatching { onPlaying?.invoke(playing != null) }
         val c = playing ?: controllers.firstOrNull()
         if (c == null) {
             state.onNoSession()

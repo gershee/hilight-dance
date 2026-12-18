@@ -30,8 +30,8 @@ android {
         // supported hardware prevents installation on devices the renderer cannot support.
         minSdk = 37
         targetSdk = 37
-        versionCode = 30
-        versionName = "1.0.19-dance.9"
+        versionCode = 31
+        versionName = "1.0.19-dance.10"
     }
 
     signingConfigs {

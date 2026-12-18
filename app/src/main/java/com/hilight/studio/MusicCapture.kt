@@ -47,6 +47,8 @@ internal class PcmCapture private constructor(
     @Volatile private var record: AudioRecord? = null
     @Volatile private var running = false
     @Volatile private var readFailed = false
+    @Volatile private var sniffer: MusicIdleSniffer? = null
+    @Volatile private var onSniffWake: (() -> Unit)? = null
     private var thread: Thread? = null
     @Volatile override var lastSignalMs = 0L
         private set
@@ -100,11 +102,13 @@ internal class PcmCapture private constructor(
     }
 
     private fun readLoop(r: AudioRecord) {
-        val buf = ShortArray(MusicAnalyzer.HOP)
+        val buf = ShortArray(IDLE_READ)
         try {
             while (running) {
+                // Deep idle: bigger reads (fewer wakeups), RMS only, no FFT and no analyzer work.
+                val sn = sniffer
                 val n = try {
-                    r.read(buf, 0, buf.size)
+                    r.read(buf, 0, if (sn != null) IDLE_READ else MusicAnalyzer.HOP)
                 } catch (t: Throwable) {
                     AppLog.w(TAG, "$feed: read failed", t)
                     -1
@@ -121,11 +125,33 @@ internal class PcmCapture private constructor(
                 var any = false
                 for (i in 0 until n) if (buf[i].toInt() != 0) { any = true; break }
                 if (any) lastSignalMs = now
+                if (sn != null) {
+                    if (sn.feed(rmsOf(buf, n))) onSniffWake?.invoke()
+                    continue
+                }
                 analyzer.pushPcm16(buf, 0, n, 1)
             }
         } finally {
             running = false
         }
+    }
+
+    /**
+     * Deep idle: keep the input open but stop analysing. [onWake] fires from the read thread once
+     * [s] hears sustained sound. The audio HAL stream stays up (a timed open/close would not wake
+     * reliably without a wakelock), but the per-hop FFT and everything behind it is skipped.
+     */
+    fun enterIdleSniff(s: MusicIdleSniffer, onWake: () -> Unit) {
+        s.reset()
+        onSniffWake = onWake
+        sniffer = s
+    }
+
+    /** Back to normal analysis; the analyzer starts clean so 3+ minutes of old state is not replayed. */
+    fun leaveIdleSniff() {
+        sniffer = null
+        onSniffWake = null
+        analyzer.reset()
     }
 
     override fun stop() {
@@ -140,6 +166,8 @@ internal class PcmCapture private constructor(
 
     companion object {
         const val SAMPLE_RATE = 44_100
+        /** Chunk size while idle-gated: one AudioRecord buffer's worth, ~46 ms. */
+        private const val IDLE_READ = 2_048
         private const val TAG = "HiLightMusic"
 
         private fun bufferBytes(): Int {

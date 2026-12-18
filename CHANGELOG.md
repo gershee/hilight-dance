@@ -2,6 +2,15 @@
 
 All notable changes to HiLight Studio are documented here.
 
+## 1.0.19-dance.10 — 2026-12-18
+
+- Music Mode (battery): new **deep idle** tier for Always-on with "Stop after silence" off. After 3 minutes of continuous silence the service pushes one final black frame and then stops pushing frames entirely (the renderer's 750 ms stale rule does the black cleanup), releases the Visualizer / playback-capture `AudioRecord`, skips all FFT, watchdog, deaf-visualizer and logging work, and sleeps on a semaphore instead of looping at 5 fps. The `MediaProjection` token is kept, so waking phone-audio capture never shows a consent prompt.
+- Music Mode: wake is callback-driven and needs no tap: `AudioPlaybackCallback` (media/game/unknown usage), the MediaSession "playing" state, and a 2 s `isMusicActive` safety-net poll for Phone audio and Both. Expected wake: well under 1 s for Phone audio (callback, then Visualizer reopen), about 0.1-0.3 s for room audio.
+- Music Mode: Mic and Both keep the microphone open but gated while idle (2048-sample reads, plain RMS, no FFT, no frames, wake after 2 consecutive chunks at or above the analyzer's silence level). A timed open/close "sniff" was rejected: without a wakelock its timers do not fire while the CPU sleeps, and it would blink the mic indicator every few seconds. So Mic users keep `FOREGROUND_SERVICE_TYPE_MICROPHONE` while idle; Phone-audio users never have the mic open (dance.9 privacy rule intact).
+- Music Mode: the foreground notification reads "Waiting for music. Nothing is recorded." while idle; the Music tab shows "Waiting for music · always on". The app holds no wakelock in any state.
+- Non-Always-on sessions, and Always-on with "Stop after silence" on, are unchanged (20 s default silence stop, session caps, thermal and renderer guards).
+- Added `MusicDeepIdleTest` (idle state machine, wake, no frames while idle, MediaProjection token kept, mic-never-for-PHONE plan, non-Always-on unchanged, mic gate).
+
 ## 1.0.19-dance.9 — 2026-12-13
 
 - Music Mode (privacy fix): removed automatic microphone fallback for `source = PHONE` so the app opens the microphone only when the user selects `MIC` or `BOTH`, added a single-chokepoint guard in `PcmCapture.createMicAudioRecord` that refuses and logs `AudioRecord(MIC)` when `source == PHONE`, and switched `MusicService` to `specialUse` FGS whenever the mic is not open (dropping `FOREGROUND_SERVICE_TYPE_MICROPHONE`).

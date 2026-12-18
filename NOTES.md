@@ -1,7 +1,7 @@
 # HiLight Dance — Music Mode fork of HiLight Studio
 
 Fork of DhananjayBhosale/hilight-studio (MIT) at upstream `d9cf449` (1.0.19-rc.1).
-Branch `music-mode`. Version `1.0.19-dance.9` (versionCode 30). App label "HiLight Dance".
+Branch `music-mode`. Version `1.0.19-dance.10` (versionCode 31). App label "HiLight Dance".
 All Music Mode code is new and written for this fork; nothing was copied from the GPL-3.0
 projects (HilightLink, hilight-plus).
 
@@ -290,6 +290,31 @@ Spotify could pause or stop when leaving focus:
    `Visualizer(0)` to the global output mix disables hardware DSP audio offload while active, and
    Android/Spotify battery optimization ("Restricted" background usage on Spotify) can still pause
    Spotify independently when it leaves foreground.
+
+## Battery: deep idle (1.0.19-dance.10)
+
+Applies only when `alwaysOn && !silenceStop` (`deepIdleEnabled`). Everyone else keeps the old path.
+State machine: `MusicDeepIdle` (pure logic, `MusicIdle.kt`); wiring is in `MusicService.runLoop`.
+
+- **Enter**: 3 min (`MusicLimits.DEEP_IDLE_AFTER_MS`) of continuous silence, with no media playback
+  signal (Phone/Both) and not in mic-fallback. Pushes one all-black frame, then no frames at all; the
+  renderer's `MUSIC_STALE_MS` (750 ms) rule does the black cleanup and releases the LED session.
+- **Released**: Visualizer / playback-capture `AudioRecord`, the 5 fps loop, FFT, watchdog, deaf-visualizer
+  tracking, 5 s log/publish. **Kept**: foreground service (Always-on survives), `MediaProjection` token
+  (no consent dialog on wake), MediaSession watcher, AudioPlaybackCallback, thermal guard.
+  No `WakeLock` anywhere in the app.
+- **Wake** (`signalIdleWake` -> semaphore the loop sleeps on): AudioPlaybackCallback with a media/game/unknown
+  config, MediaSession PLAYING, 2 s `isMusicActive` poll as safety net (Phone, Both), mic level gate
+  (Mic, Both). A source/prefer-playback change or leaving Always-on also wakes. On wake the phone input is
+  rebuilt from the kept projection, a live mic is not reopened, and 30 fps resumes.
+- **Mic**: Mic and Both keep `AudioRecord(MIC)` open but gated (`PcmCapture.enterIdleSniff`: 2048-sample
+  reads, RMS only, wake after 2 consecutive chunks >= 0.004). Chosen over a timed open/close sniff because
+  without a wakelock a timer does not fire while the CPU is suspended, and each open would flash the mic
+  indicator. FGS type stays `microphone` for those sources while idle; Phone audio never has it.
+- **Phone-only**: nothing but callbacks. The mic is never opened (dance.9 guard unchanged).
+- **Logs**: `deep idle: entered ...` / `deep idle: wake (reason) ...` under tag `HiLightMusic`.
+- **Unverified on device** (no phone attached when built): real wake latency, whether releasing the
+  session-0 Visualizer lets the audio HAL sleep, AudioPlaybackCallback delivery with the screen off.
 
 ## Build
 

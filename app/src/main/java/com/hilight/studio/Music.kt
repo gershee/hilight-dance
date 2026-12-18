@@ -133,6 +133,13 @@ object MusicLimits {
     const val UNLIMITED_REMAINING_MS = -1L
     /** Without a renderer to show anything, stop holding the microphone after this long. */
     const val NO_RENDERER_STOP_MS = 15_000L
+    /** Continuous silence before Always-on drops into deep idle (see MusicIdle.kt). */
+    const val DEEP_IDLE_AFTER_MS = 3 * 60_000L
+    /** Safety-net poll while idle; the playback/mic callbacks are the primary wake path. */
+    const val DEEP_IDLE_POLL_MS = 2_000L
+    /** Mic idle gate level: same as MusicAnalyzer.SILENCE_RMS so idle never wakes on what is silence. */
+    const val IDLE_SNIFF_RMS = 0.004
+    const val IDLE_SNIFF_WAKE_CHUNKS = 2
 }
 
 data class MusicSettings(
@@ -333,6 +340,8 @@ data class MusicLive(
     val mediaAccess: Boolean = true,
     /** Thermal guard reduced brightness to 50% of the cap due to MODERATE thermal status. */
     val thermalDimmed: Boolean = false,
+    /** Always-on deep idle: captures released, no frames pushed, waiting for music. */
+    val idle: Boolean = false,
 )
 
 /**
@@ -582,6 +591,16 @@ internal class MusicInputRecovery(
     fun onOutputRouteChanged(nowMs: Long) {
         synchronized(lock) {
             pendingRouteChangeAtMs = nowMs
+        }
+    }
+
+    /**
+     * Drops a route change that happened while deep idle had no inputs open; waking rebuilds the
+     * phone input anyway, so replaying it would only cause a pointless second rebuild.
+     */
+    fun discardPendingRouteChange() {
+        synchronized(lock) {
+            pendingRouteChangeAtMs = -1L
         }
     }
 

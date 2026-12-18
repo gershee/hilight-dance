@@ -60,6 +60,11 @@ class MusicService : Service() {
     @Volatile private var micClosedReason = "init"
     @Volatile private var micSuspendedAfterFallbackExit = false
 
+    // Always-on deep idle (see MusicIdle.kt). Written by wake callbacks on any thread; the loop sleeps
+    // on [idleSignal] while idle, so a wake is immediate and nothing polls on a timer.
+    @Volatile private var deepIdleActive = false
+    @Volatile private var idleWakeReason: String? = null
+    private val idleSignal = java.util.concurrent.Semaphore(0)
     private val trackState = MusicTrackState()
     private var media: MusicMedia? = null
 
@@ -157,8 +162,13 @@ class MusicService : Service() {
         }
         if (media == null) {
             // Only while a session runs: track changes and artwork colours, never stored.
-            runCatching { media = MusicMedia(this, trackState).also { it.start() } }
-                .onFailure { AppLog.w(TAG, "could not start MusicMedia", it) }
+            runCatching {
+                media = MusicMedia(this, trackState) { playing ->
+                    if (playing && deepIdleWakeOnPlayback(store.music.value.source)) {
+                        signalIdleWake("media session")
+                    }
+                }.also { it.start() }
+            }.onFailure { AppLog.w(TAG, "could not start MusicMedia", it) }
         }
         if (registerThermalGuard()) {
             // Device already SEVERE or worse before loop starts.
@@ -187,6 +197,8 @@ class MusicService : Service() {
 
     override fun onDestroy() {
         stopping = true
+        deepIdleActive = false
+        idleSignal.release()
         runCatching { unregisterThermalGuard() }
         runCatching { unregisterAudioDeviceCallback() }
         runCatching { unregisterAudioPlaybackCallback() }
@@ -269,6 +281,64 @@ class MusicService : Service() {
         }
     }
 
+    // ------------------------------------------------------------------ deep idle
+
+    /** Any thread. Ignored unless idle; the first reason wins and is logged on wake. */
+    private fun signalIdleWake(reason: String) {
+        if (!deepIdleActive) return
+        if (idleWakeReason == null) idleWakeReason = reason
+        idleSignal.release()
+    }
+
+    private fun refreshNotification() {
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification())
+        }.onFailure { AppLog.w(TAG, "could not refresh notification", it) }
+    }
+
+    /**
+     * Music thread. Releases what [deepIdlePlan] says to release, gates the mic, and flips the
+     * notification. The MediaProjection token is deliberately never touched (no consent on wake).
+     * The caller has already pushed the final black frame.
+     */
+    private fun enterDeepIdle(settings: MusicSettings) {
+        val plan = deepIdlePlan(settings.source, mic != null, projection != null)
+        if (plan.closePhoneCapture) {
+            phone?.stop()
+            phone = null
+        }
+        if (plan.closeMic) {
+            closeMic(settings.source, reason = "deep_idle")
+        } else if (plan.keepMic) {
+            (mic as? PcmCapture)?.enterIdleSniff(MusicIdleSniffer()) { signalIdleWake("mic level") }
+        }
+        idleWakeReason = null
+        idleSignal.drainPermits()
+        deepIdleActive = true
+        refreshNotification()
+        AppLog.i(
+            TAG,
+            "deep idle: entered after ${MusicLimits.DEEP_IDLE_AFTER_MS / 1000}s of silence " +
+                "(source=${settings.source.key}, mic=${if (plan.keepMic) "open-gated" else "closed"}, " +
+                "projection=${if (plan.keepProjection) "held" else "none"}, fgs=0x${plan.fgsType.toString(16)})",
+        )
+    }
+
+    /**
+     * Music thread. Forces the phone input to be rebuilt (from the kept projection, or the Visualizer)
+     * on the normal configure path; a live mic is not reopened, only un-gated.
+     */
+    private fun exitDeepIdle(reason: String, idleForMs: Long) {
+        deepIdleActive = false
+        idleWakeReason = null
+        idleSignal.drainPermits()
+        (mic as? PcmCapture)?.leaveIdleSniff()
+        recovery.discardPendingRouteChange()
+        configuredSource = null
+        refreshNotification()
+        AppLog.i(TAG, "deep idle: wake ($reason) after ${idleForMs / 1000}s idle; resuming capture")
+    }
+
     // ------------------------------------------------------------------ loop
 
     private fun runLoop() {
@@ -297,6 +367,10 @@ class MusicService : Service() {
         var prevFrameStart = t0
         var staleDataLogged = false
         var phoneGatedLogged = false
+        val deepIdle = MusicDeepIdle()
+        var idleSource: MusicSource? = null
+        var idlePrefer = false
+        var idleSinceMs = 0L
 
         try {
             while (!stopping) {
@@ -304,6 +378,41 @@ class MusicService : Service() {
                 val loopDtMs = (frameStart - prevFrameStart).coerceIn(1L, 500L)
                 prevFrameStart = frameStart
                 val settings = store.music.value
+
+                // --- deep idle: no frames, no capture work; sleep until a wake signal ------------
+                if (deepIdle.idle) {
+                    val sameConfig = settings.source == idleSource &&
+                        settings.preferPlaybackCapture == idlePrefer
+                    // Safety net only: the playback / media-session / mic callbacks normally wake us.
+                    val polled = deepIdleWakeOnPlayback(settings.source) &&
+                        readPlaybackSnapshot(audio).isMediaActive
+                    val reason = when {
+                        idleWakeReason != null -> idleWakeReason
+                        polled -> "isMusicActive poll"
+                        mic?.isAlive == false -> "mic input died" // let normal recovery rebuild it
+                        else -> null
+                    }
+                    val event = deepIdle.update(
+                        frameStart,
+                        enabled = deepIdleEnabled(settings) && sameConfig,
+                        silent = false,
+                        wakeSignal = reason != null,
+                    )
+                    if (event == DeepIdleEvent.WAKE) {
+                        exitDeepIdle(reason ?: "settings changed", frameStart - idleSinceMs)
+                        current = null
+                        staleDataLogged = false
+                        noRendererSinceMs = -1
+                        bothSwitchCandidateSinceMs = -1
+                        rebuildLogReason = "wake from deep idle"
+                        // fall through: the normal path below rebuilds the phone input this pass
+                    } else {
+                        idleSignal.tryAcquire(MusicLimits.DEEP_IDLE_POLL_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        idleSignal.drainPermits()
+                        prevFrameStart = SystemClock.elapsedRealtime()
+                        continue
+                    }
+                }
 
                 if (lastRequestedSource != null &&
                     (lastRequestedSource != settings.source ||
@@ -635,6 +744,42 @@ class MusicService : Service() {
                     noRendererSinceMs = -1
                 }
 
+                // --- deep idle entry (Always-on only; a no-op for every other mode) ---------------
+                // A media playback signal vetoes entry for Phone/Both even when the capture is silent
+                // (for example an app that blocks playback capture), so idle never hides playing audio.
+                val idleBlocked = deafVisualizer.mode == DeafVisualizerMode.MIC_FALLBACK ||
+                    (deepIdleWakeOnPlayback(settings.source) && playbackSnap.isMediaActive)
+                if (deepIdle.update(
+                        now,
+                        enabled = deepIdleEnabled(settings),
+                        silent = isSilent && !idleBlocked,
+                        wakeSignal = false,
+                    ) == DeepIdleEvent.ENTER
+                ) {
+                    // One last dark frame so the renderer is certain to have a black frame as its
+                    // newest; with no more frames it cleans up and releases after MUSIC_STALE_MS.
+                    lastResult = store.pushMusicFrame(IntArray(LED_COUNT) { 0xFF000000.toInt() })
+                    enterDeepIdle(settings)
+                    idleSource = settings.source
+                    idlePrefer = settings.preferPlaybackCapture
+                    idleSinceMs = now
+                    current = null
+                    store.updateMusicLive(
+                        MusicLive(
+                            feed = mic?.feed ?: MusicFeed.NONE,
+                            silent = true,
+                            idle = true,
+                            link = lastResult.code,
+                            linkOk = lastResult.ok,
+                            remainingMs = store.musicRemainingMs(),
+                            style = styleKey,
+                            mediaAccess = track.access,
+                            thermalDimmed = thermalDimmed,
+                        )
+                    )
+                    continue
+                }
+
                 // --- publish + log ---------------------------------------------------------
                 if (now - lastPublishMs >= PUBLISH_MS) {
                     lastPublishMs = now
@@ -850,6 +995,13 @@ class MusicService : Service() {
         val cb = object : AudioManager.AudioPlaybackCallback() {
             override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>?) {
                 cachedPlaybackUsages = configs.orEmpty().map { it.audioAttributes.usage }
+                // Primary deep-idle wake for Phone/Both: the system tells us when playback starts.
+                if (deepIdleActive &&
+                    deepIdleWakeOnPlayback(store.music.value.source) &&
+                    cachedPlaybackUsages.any(::isMediaPlaybackUsage)
+                ) {
+                    signalIdleWake("playback config")
+                }
             }
         }
         val registered = runCatching { am.registerAudioPlaybackCallback(cb, main) }
@@ -1068,7 +1220,12 @@ class MusicService : Service() {
         )
         return Notification.Builder(this, CHANNEL)
             .setContentTitle(getString(R.string.music_notification_title))
-            .setContentText(getString(R.string.music_notification_text))
+            .setContentText(
+                getString(
+                    if (deepIdleActive) R.string.music_notification_text_idle
+                    else R.string.music_notification_text,
+                ),
+            )
             .setSmallIcon(R.drawable.hilight_logo)
             .setOngoing(true)
             .setContentIntent(open)
